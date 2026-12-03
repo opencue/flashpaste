@@ -209,6 +209,8 @@ case "${BRIDGE_KIND:-}" in
 esac
 END
 chmod +x "$tmp/flashpaste-gnome-clipboard"
+printf '790 (node) S 789 789 100 42 789 0\n' >"$FLASHPASTE_PROC_ROOT/790/stat"
+paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
 for agent in claude codex; do
     printf '790 (%s) S 789 790 100 42 789 0\n' "$agent" >"$FLASHPASTE_PROC_ROOT/790/stat"
     assert_probe 1 DISPLAY=:1 X_TYPES=image/png
