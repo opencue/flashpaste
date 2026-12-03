@@ -132,20 +132,8 @@ dir=${XDG_CACHE_HOME:-$HOME/.cache}/flashpaste/codex-attachments
 exec 9>"$dir/.lock" || native_fallback cache-lock-open "$?"
 flock -n 9 || native_fallback cache-busy "$?"
 image=$(mktemp --suffix=.png "$dir/image.XXXXXXXX") || native_fallback cache-create "$?"
-
-refs=/tmp/flashpaste-codex-${client_token%-*}
-prepare_refs() {
-    [[ -d $refs ]] || mkdir -m 700 -- "$refs" 2>/dev/null || [[ -d $refs ]] || return 1
-    [[ ! -L $refs && -O $refs && $(stat -c '%a' -- "$refs") == 700 ]] || return 2
-}
-refs_job=
-trap 'if [[ -n $refs_job ]]; then wait "$refs_job" || :; fi; rm -f -- "$image"' EXIT
-if [[ ${5:-} == clipboard ]]; then
-    # This directory check does not need the payload. Overlap it with the
-    # clipboard transfer, but do not publish a reference until both succeed.
-    prepare_refs &
-    refs_job=$!
-fi
+cache_check=
+trap 'if [[ -n $cache_check ]]; then wait "$cache_check" || :; fi; rm -f -- "$image"' EXIT
 # Write straight to the attachment instead of relaying the PNG through a pipe.
 # Leave one extra KiB so even a truncated oversized write fails the size check.
 kind=
@@ -175,14 +163,6 @@ if [[ -z $kind ]]; then
         exec timeout -k 0.05s "$read_timeout" "${read_png[@]}"
     ) >"$image" 2>/dev/null || native_fallback read-png "$?"
 fi
-if [[ $kind != text ]]; then
-    size=$(wc -c <"$image") || native_fallback png-size "$?"
-    (( size >= 45 && size <= 16777216 )) || native_fallback png-size
-    header=$(od -An -tx1 -N16 "$image") || native_fallback png-header "$?"
-    [[ ${header//[[:space:]]/} == 89504e470d0a1a0a0000000d49484452 ]] || native_fallback png-header
-    end=$(od -An -tx1 -j "$((size - 12))" -N12 -- "$image") || native_fallback png-footer "$?"
-    [[ ${end//[[:space:]]/} == 0000000049454e44ae426082 ]] || native_fallback png-footer
-fi
 # Reclaim old files only when needed for space. Never evict a recent draft
 # attachment; if the cache is still full, fall back to the dispatcher.
 cache_has_space() {
@@ -190,27 +170,31 @@ cache_has_space() {
     usage=$(du -sb -- "$dir") || return 1
     (( ${usage%%[[:space:]]*} <= 134217728 ))
 }
-if [[ $kind != text ]] && ! cache_has_space; then
-    find "$dir" -maxdepth 1 -type f -name 'image.????????.png' -mmin +1440 -delete || native_fallback cache-prune "$?"
-    cache_has_space || native_fallback cache-full
+if [[ $kind != text ]]; then
+    size=$(wc -c <"$image") || native_fallback png-size "$?"
+    (( size >= 45 && size <= 16777216 )) || native_fallback png-size
+    # The complete file is already counted by du, and the cache lock is
+    # held through publication. Check capacity while inspecting PNG framing.
+    cache_has_space &
+    cache_check=$!
+    header=$(od -An -tx1 -N16 "$image") || native_fallback png-header "$?"
+    [[ ${header//[[:space:]]/} == 89504e470d0a1a0a0000000d49484452 ]] || native_fallback png-header
+    end=$(od -An -tx1 -j "$((size - 12))" -N12 -- "$image") || native_fallback png-footer "$?"
+    [[ ${end//[[:space:]]/} == 0000000049454e44ae426082 ]] || native_fallback png-footer
+    if ! wait "$cache_check"; then
+        find "$dir" -maxdepth 1 -type f -name 'image.????????.png' -mmin +1440 -delete || native_fallback cache-prune "$?"
+        cache_has_space || native_fallback cache-full
+    fi
+    cache_check=
 fi
 [[ $kind == text ]] || foreground_codex "$3" || native_fallback pane-changed
 
 # The synchronous tmux menu queue reads this client's reference before
 # processing another action from the same client. The reference names
 # an immutable attachment; concurrent clients use separate slots.
-refs_status=0
-if [[ -n $refs_job ]]; then
-    wait "$refs_job" || refs_status=$?
-    refs_job=
-else
-    prepare_refs || refs_status=$?
-fi
-case "$refs_status" in
-    0) ;;
-    1) native_fallback reference-directory ;;
-    *) native_fallback reference-owner ;;
-esac
+refs=/tmp/flashpaste-codex-${client_token%-*}
+[[ -d $refs ]] || mkdir -m 700 -- "$refs" 2>/dev/null || [[ -d $refs ]] || native_fallback reference-directory
+[[ ! -L $refs && -O $refs && $(stat -c '%a' -- "$refs") == 700 ]] || native_fallback reference-owner
 reference=$refs/ref-$client_token
 if [[ ! -e $reference ]]; then
     shopt -s nullglob
