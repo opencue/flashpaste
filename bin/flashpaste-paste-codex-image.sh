@@ -132,7 +132,20 @@ dir=${XDG_CACHE_HOME:-$HOME/.cache}/flashpaste/codex-attachments
 exec 9>"$dir/.lock" || native_fallback cache-lock-open "$?"
 flock -n 9 || native_fallback cache-busy "$?"
 image=$(mktemp --suffix=.png "$dir/image.XXXXXXXX") || native_fallback cache-create "$?"
-trap 'rm -f -- "$image"' EXIT
+
+refs=/tmp/flashpaste-codex-${client_token%-*}
+prepare_refs() {
+    [[ -d $refs ]] || mkdir -m 700 -- "$refs" 2>/dev/null || [[ -d $refs ]] || return 1
+    [[ ! -L $refs && -O $refs && $(stat -c '%a' -- "$refs") == 700 ]] || return 2
+}
+refs_job=
+trap 'if [[ -n $refs_job ]]; then wait "$refs_job" || :; fi; rm -f -- "$image"' EXIT
+if [[ ${5:-} == clipboard ]]; then
+    # This directory check does not need the payload. Overlap it with the
+    # clipboard transfer, but do not publish a reference until both succeed.
+    prepare_refs &
+    refs_job=$!
+fi
 # Write straight to the attachment instead of relaying the PNG through a pipe.
 # Leave one extra KiB so even a truncated oversized write fails the size check.
 kind=
@@ -186,9 +199,18 @@ fi
 # The synchronous tmux menu queue reads this client's reference before
 # processing another action from the same client. The reference names
 # an immutable attachment; concurrent clients use separate slots.
-refs=/tmp/flashpaste-codex-${client_token%-*}
-[[ -d $refs ]] || mkdir -m 700 -- "$refs" 2>/dev/null || [[ -d $refs ]] || native_fallback reference-directory
-[[ ! -L $refs && -O $refs && $(stat -c '%a' -- "$refs") == 700 ]] || native_fallback reference-owner
+refs_status=0
+if [[ -n $refs_job ]]; then
+    wait "$refs_job" || refs_status=$?
+    refs_job=
+else
+    prepare_refs || refs_status=$?
+fi
+case "$refs_status" in
+    0) ;;
+    1) native_fallback reference-directory ;;
+    *) native_fallback reference-owner ;;
+esac
 reference=$refs/ref-$client_token
 if [[ ! -e $reference ]]; then
     shopt -s nullglob
