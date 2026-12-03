@@ -18,11 +18,15 @@ check() { # desc want_rc actual_rc
 
 # Consistent fixtures: kitty leaves ctrl+v unbound (canonical: UNBOUND since
 # 2026-06-10 — XWayland kitty broke the router's tmux detection), tmux binds
-# C-v to the trigger.
+# C-v to the optional native path with a trigger fallback.
 printf '# ctrl+v intentionally unmapped\nmap ctrl+shift+v paste_from_clipboard\n' > "$T/kitty.ok"
-printf 'bind -n C-v run-shell -b "flashpaste-trigger %%pane"\n' > "$T/tmux.ok"
+printf 'bind -n C-v if-shell "flashpaste-paste-codex-image.sh on 0 42 100-42 clipboard"\n' > "$T/tmux.ok"
 CANONICAL="$CANON" KITTY_CONF="$T/kitty.ok" TMUX_CONF="$T/tmux.ok" bash "$CHECK" >/dev/null 2>&1
 check "consistent configs -> rc 0" 0 $?
+
+CANONICAL="$CANON" KITTY_CONF="$HERE/../examples/kitty.conf.snippet" \
+  TMUX_CONF="$HERE/../examples/tmux.conf.snippet" bash "$CHECK" >/dev/null 2>&1
+check "shipped examples leave Ctrl+V to tmux" 0 $?
 
 # Drift: kitty still intercepts ctrl+v (any binding violates UNBOUND).
 printf 'map ctrl+v launch -- /x/kitty-paste-router.sh\n' > "$T/kitty.drift"
@@ -43,7 +47,7 @@ check "literal + : 'ctrlv' binding does not violate ctrl+v UNBOUND -> rc 0" 0 $?
 
 # Positive-substring rules still work: a canonical that REQUIRES the router
 # must fail when kitty routes elsewhere, and pass when it matches.
-printf 'kitty  ctrl+v  kitty-paste-router.sh\ntmux   C-v     flashpaste-trigger\n' > "$T/canon.positive"
+printf 'kitty  ctrl+v  kitty-paste-router.sh\ntmux   C-v     flashpaste-paste-codex-image.sh\n' > "$T/canon.positive"
 printf 'map ctrl+v launch -- /x/kitty-paste-router.sh\n' > "$T/kitty.router"
 CANONICAL="$T/canon.positive" KITTY_CONF="$T/kitty.router" TMUX_CONF="$T/tmux.ok" bash "$CHECK" >/dev/null 2>&1
 check "positive rule: router binding matches -> rc 0" 0 $?

@@ -1,16 +1,8 @@
 # ── flashpaste kitty integration ───────────────────────────────────
 # Append this to ~/.config/kitty/kitty.conf and restart kitty.
 #
-# Why the no-arg invocation handles Ctrl+V: kitty's keybindings fire
-# on the physical keystroke BEFORE the byte reaches tmux. paste_image.sh
-# (no arg) runs `kitty @ action paste_from_clipboard`, which works for
-# text paste. For images, use Ctrl+Alt+V which sends a raw \026 byte
-# via `kitty @ send-text` so the inner TUI gets the keystroke directly.
-
-# Ctrl+V → tier-3 path through flashpasted daemon (~5ms round-trip).
-# paste_image.sh stays as the fallback when the daemon socket is missing
-# (e.g. before `systemctl --user start flashpasted.service`).
-map ctrl+v       launch --type=background --copy-env -- sh -c 'helper=$(flashpaste paths --paste-image 2>/dev/null || printf %s "$HOME/paste_image.sh"); flashpaste-trigger "$(tmux display-message -p "#{pane_id}" 2>/dev/null)" 2>/dev/null || exec "$helper"'
+# Leave Ctrl+V unbound here. tmux handles it for the client that pressed it.
+# Remove any older "map ctrl+v" Flashpaste line before reloading Kitty.
 
 # Ctrl+Alt+V → force the legacy image-paste path (sends raw Ctrl-V via
 # kitty @ send-text). Useful when the daemon is intentionally disabled

@@ -21,6 +21,5 @@
 # correct pane), and Claude Code reads the clipboard itself elsewhere.
 kitty  ctrl+v  UNBOUND
 
-# tmux's root Ctrl+V must hit the fast Rust trigger (daemon), falling back to
-# the bash dispatcher when the daemon is down.
-tmux   C-v     flashpaste-trigger
+# tmux tests the optional native Codex path before the daemon/Bash fallback.
+tmux   C-v     flashpaste-paste-codex-image.sh

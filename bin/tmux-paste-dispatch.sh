@@ -262,6 +262,14 @@ fi
 # latency from ~410ms to ~120ms (just the early-preload sleep + kitty
 # send-text round-trip + tmux unbind).
 # ────────────────────────────────────────────────────────────────────
+# Restore exactly the binding we removed after Kitty's synthetic Ctrl-V
+# clears the key table. Never replace a custom/native binding with a default.
+rebind_ctrl_v() {
+  [ -n "$1" ] || return 0
+  setsid -f sh -c 'sleep 0.1; printf "%s\n" "$1" | tmux source-file -' sh "$1" \
+    </dev/null >/dev/null 2>&1
+}
+
 if [ "$_early_loaded" = "1" ]; then
   _fp_client_term=$(tmux display-message -p -t "$pane" '#{client_termname}' 2>/dev/null)
   log "FAST PATH: early-preload succeeded, terminal='$_fp_client_term'"
@@ -273,16 +281,13 @@ if [ "$_early_loaded" = "1" ]; then
       done
       if [ -n "$_fp_sock" ]; then
         t "fast-path before-unbind"
-        tmux unbind -n C-v 2>>"$LOG"
+        _ctrl_v_binding=$(tmux list-keys -T root C-v \; unbind -n C-v 2>>"$LOG")
         t "fast-path after-unbind"
         printf '\026' | kitty @ --to "$_fp_sock" send-text --match state:focused --stdin 2>>"$LOG"
         t "fast-path after-send-text"
         clog "paste-dispatch" "event=fast-path-done" "transport=kitty-send-text" "mime='$_early_mime'"
         log "FAST PATH: send-text done"
-        setsid -f sh -c '
-          sleep 0.1
-          tmux bind -n C-v run-shell -b "TMUX_PASTE_TRIGGER=ctrl-v flashpaste-trigger '\''#{pane_id}'\'' 2>/dev/null || TMUX_PASTE_TRIGGER=ctrl-v tmux-paste-dispatch '\''#{pane_id}'\'' 2>/dev/null || TMUX_PASTE_TRIGGER=ctrl-v tmux-paste-dispatch.sh '\''#{pane_id}'\''"
-        ' </dev/null >/dev/null 2>&1
+        rebind_ctrl_v "$_ctrl_v_binding"
         t "fast-path exit"
         exit 0
       fi
@@ -564,15 +569,12 @@ if [ "$has_image" -eq 1 ]; then
         # process group so it survives script exit; SIGHUP from the
         # closing pty can't reach a setsid'd process).
         log "image-paste: unbinding tmux C-v temporarily"
-        tmux unbind -n C-v 2>>"$LOG"
+        _ctrl_v_binding=$(tmux list-keys -T root C-v \; unbind -n C-v 2>>"$LOG")
         printf '\026' | kitty @ --to "$sock" send-text --match state:focused --stdin 2>>"$LOG"
         rc=$?
         log "kitty send-text Ctrl-V exit=$rc"
         clog "paste-dispatch" "event=image-ctrlv-sent" "transport=kitty-send-text-unbound" "rc=$rc"
-        setsid -f sh -c '
-          sleep 0.1
-          tmux bind -n C-v run-shell -b "TMUX_PASTE_TRIGGER=ctrl-v flashpaste-trigger '\''#{pane_id}'\'' 2>/dev/null || TMUX_PASTE_TRIGGER=ctrl-v tmux-paste-dispatch '\''#{pane_id}'\'' 2>/dev/null || TMUX_PASTE_TRIGGER=ctrl-v tmux-paste-dispatch.sh '\''#{pane_id}'\''"
-        ' </dev/null >/dev/null 2>&1
+        rebind_ctrl_v "$_ctrl_v_binding"
         log "image-paste: rebind scheduled (setsid +100ms)"
         exit 0
       fi
