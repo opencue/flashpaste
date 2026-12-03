@@ -492,3 +492,12 @@ If FlashPaste saved you a Wayland headache, a [GitHub star](https://github.com/o
 ```
 
 </details>
+
+## Star History
+
+<a href="https://github.com/opencue/flashpaste/stargazers">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=opencue/flashpaste&amp;type=Date&amp;theme=dark">
+    <img alt="GitHub Star History for opencue/flashpaste" src="https://api.star-history.com/svg?repos=opencue/flashpaste&amp;type=Date">
+  </picture>
+</a>
