@@ -319,9 +319,9 @@ No. FlashPaste only handles clipboard events that you explicitly trigger (`PrtSc
 </details>
 
 <details>
-<summary><b>Does FlashPaste work with Codex CLI, Aider, llm, or Continue?</b></summary>
+<summary><b>Does FlashPaste work with Claude Code, Codex CLI, Aider, llm, or Continue?</b></summary>
 
-Yes. FlashPaste targets the *terminal*, not any specific agent. Claude Code and Codex use the raw Ctrl-V image-paste path; Aider is detected and receives `/add <staged-image-path>` so it attaches the file directly. `llm` is a one-shot CLI rather than a resident TUI, so FlashPaste does not auto-type a shell command for it; use `llm -a <path>` or the MCP tools for that workflow. The MCP server additionally exposes `take_screenshot` / `read_clipboard` / `copy_text` / `paste_to_pane` to any MCP-capable client.
+Yes. The tmux Ctrl+V shortcut can attach a staged PNG directly when the foreground process group contains `claude` or `codex`. Launchers that don't expose either process name use the existing raw Ctrl+V fallback. Aider receives `/add <staged-image-path>` instead. `llm` is a one-shot CLI rather than a resident TUI, so FlashPaste does not auto-type a shell command for it; use `llm -a <path>` or the MCP tools for that workflow. The MCP server additionally exposes `take_screenshot` / `read_clipboard` / `copy_text` / `paste_to_pane` to any MCP-capable client.
 
 </details>
 

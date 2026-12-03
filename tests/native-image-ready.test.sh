@@ -209,9 +209,16 @@ case "${BRIDGE_KIND:-}" in
 esac
 END
 chmod +x "$tmp/flashpaste-gnome-clipboard"
-env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false \
-    BRIDGE_KIND=png "$probe" on 0 100 "$token" clipboard
-[[ $(wc -c <"$(staged_path)") = 80 ]]
+printf '790 (node) S 789 789 100 42 789 0\n' >"$FLASHPASTE_PROC_ROOT/790/stat"
+paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+for agent in claude codex; do
+    printf '790 (%s) S 789 790 100 42 789 0\n' "$agent" >"$FLASHPASTE_PROC_ROOT/790/stat"
+    assert_probe 1 DISPLAY=:1 X_TYPES=image/png
+    paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+    printf '790 (%s) S 789 789 100 42 789 0\n' "$agent" >"$FLASHPASTE_PROC_ROOT/790/stat"
+    paste_mode=clipboard assert_probe 0 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+    [[ $(wc -c <"$(staged_path)") = 80 ]]
+done
 printf 'Új szöveg\nmásodik sor\n\n' >"$tmp/live-text"
 env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false DISPLAY=:1 \
     X_TYPES=image/png BRIDGE_KIND=text "$probe" on 0 100 "$token" clipboard
@@ -263,6 +270,4 @@ assert_probe 0 DISPLAY=:1 X_TYPES=image/png
 touch "$ref_dir/ref-$$-100"
 assert_probe 1 DISPLAY=:1 X_TYPES=image/png
 
-printf '790 (codex) S 789 790 100 42 789 0\n' >"$FLASHPASTE_PROC_ROOT/790/stat"
-assert_probe 1 DISPLAY=:1 X_TYPES=image/png
 echo 'Native image eligibility: PASS'
