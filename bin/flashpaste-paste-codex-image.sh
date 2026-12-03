@@ -46,7 +46,11 @@ foreground_codex() {
     return 1
 }
 
-foreground_codex "$3" || exit 1
+# GNOME's plain text is useful in any pane; only Codex may receive a
+# staged PNG path. Non-Codex panes must not probe other image backends.
+codex=0
+if foreground_codex "$3"; then codex=1; fi
+[[ $codex == 1 || ${5:-} == clipboard ]] || exit 1
 
 native_fallback() {
     # Report only metadata, never clipboard contents, filenames or MIME lists.
@@ -116,7 +120,9 @@ bridge=
 if [[ $backend == wayland && ${5:-} == clipboard ]]; then
     bridge=$(command -v flashpaste-gnome-clipboard) || :
 fi
-[[ -n $bridge ]] || probe_clipboard || exit 1
+if [[ -z $bridge ]]; then
+    [[ $codex == 1 ]] && probe_clipboard || exit 1
+fi
 
 umask 077
 dir=${XDG_CACHE_HOME:-$HOME/.cache}/flashpaste/codex-attachments
@@ -133,8 +139,10 @@ kind=
 if [[ -n $bridge ]]; then
     kind=$(timeout -k 0.05s 0.85s "$bridge" 3<>"$image" 2>/dev/null) || kind=
     if [[ $kind == png || $kind == text ]]; then
+        [[ $kind == text || $codex == 1 ]] || exit 1
         backend=gnome
     else
+        [[ $codex == 1 ]] || exit 1
         kind=
         probe_clipboard || exit 1
         # The compositor owns a duplicate of FD 3 and may finish writing
@@ -173,7 +181,7 @@ if [[ $kind != text ]] && ! cache_has_space; then
     find "$dir" -maxdepth 1 -type f -name 'image.????????.png' -mmin +1440 -delete || native_fallback cache-prune "$?"
     cache_has_space || native_fallback cache-full
 fi
-foreground_codex "$3" || native_fallback pane-changed
+[[ $kind == text ]] || foreground_codex "$3" || native_fallback pane-changed
 
 # The synchronous tmux menu queue reads this client's reference before
 # processing another action from the same client. The reference names

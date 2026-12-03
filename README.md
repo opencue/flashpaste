@@ -257,9 +257,11 @@ install -Dm755 bin/flashpaste-gnome-clipboard "$HOME/.local/bin/flashpaste-gnome
 install -Dm755 bin/flashpaste-paste-codex-image.sh "$HOME/.local/bin/flashpaste-paste-codex-image.sh"
 ```
 
-Use the updated right-click binding from `examples/tmux.conf.snippet` and set
-`@flashpaste-native-codex-image` to `on`. The updated binding removes temporary
-text after loading it. After your next normal GNOME login, run
+Use the updated Ctrl+V and right-click bindings from `examples/tmux.conf.snippet`
+and set `@flashpaste-native-codex-image` to `on`. Remove any old `map ctrl+v`
+line from Kitty so the key reaches tmux; the manual Ctrl+Alt+V can stay.
+The native route pastes plain text in any pane and attaches PNGs in Codex.
+After your next normal GNOME login, run
 `gnome-extensions enable clipboard@flashpaste`. To opt out again, run
 `gnome-extensions disable clipboard@flashpaste`. If the service is unavailable,
 or the offer is neither supported text nor PNG, the existing paste path is used.

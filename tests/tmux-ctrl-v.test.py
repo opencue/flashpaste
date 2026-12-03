@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Verify the shipped Ctrl+V binding on an isolated tmux server (Linux, tmux 3.8)."""
+import base64
+import os
+from pathlib import Path
+import pty
+import shlex
+import subprocess
+import tempfile
+import time
+
+root = Path(__file__).resolve().parents[1]
+text = "Facebook próba — árvíztűrő\n".encode()
+png = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4a/wfAAQAAhAO"
+    "pxbfAAAAAElFTkSuQmCC"
+)
+
+
+def wait_for(predicate):
+    for _ in range(120):
+        if result := predicate():
+            return result
+        time.sleep(0.025)
+    raise AssertionError("timed out waiting for tmux")
+
+
+with tempfile.TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    (tmp / "clipboard.txt").write_bytes(text)
+    (tmp / "clipboard.png").write_bytes(png)
+    bridge = tmp / "flashpaste-gnome-clipboard"
+    bridge.write_text("""#!/bin/sh
+case "$FP_KIND" in
+    text) cat "$FP_TMP/clipboard.txt" >&3; echo text ;;
+    png) cat "$FP_TMP/clipboard.png" >&3; echo png ;;
+    *) exit 1 ;;
+esac
+""")
+    trigger = tmp / "flashpaste-trigger"
+    trigger.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >>"$FP_TMP/fallback"\n')
+    for stub in (bridge, trigger):
+        stub.chmod(0o700)
+
+    reader = tmp / "reader.py"
+    reader.write_text("""import ctypes, os, sys, tty
+ctypes.CDLL(None).prctl(15, sys.argv[2].encode(), 0, 0, 0)
+tty.setraw(0)
+os.write(1, b"\\x1b[?2004h")
+with open(sys.argv[1], "ab", buffering=0) as out:
+    while True:
+        out.write(os.read(0, 65536))
+""")
+    env = dict(os.environ, PATH=f"{tmp}:{root / 'bin'}:{os.environ['PATH']}",
+               TERM="xterm-256color", FP_TMP=str(tmp), XDG_CACHE_HOME=str(tmp / "cache"),
+               WAYLAND_DISPLAY="fixture", FLASHPASTE_REAL_WL_PASTE="/bin/false",
+               DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
+    for key in ("TMUX", "TMUX_PANE", "DISPLAY"):
+        env.pop(key, None)
+    base = ["tmux", "-S", str(tmp / "tmux.sock"), "-f", "/dev/null"]
+
+    def tmux(*args):
+        return subprocess.check_output(base + list(args), env=env, text=True).strip()
+
+    master, slave = pty.openpty()
+    attached = refs = None
+    try:
+        for pane in ("target", "other"):
+            out = tmp / pane
+            name = "codex" if pane == "target" else "plain-shell"
+            tmux("new-session", "-ds", pane, "python3", str(reader), str(out), name)
+            wait_for(out.exists)
+        tmux("source-file", str(root / "examples/tmux.conf.snippet"))
+        tmux("set", "-g", "@flashpaste-native-codex-image", "on")
+        attached = subprocess.Popen(base + ["attach", "-t", "target"], env=env,
+                                    stdin=slave, stdout=slave, stderr=slave)
+        client = wait_for(lambda: tmux("list-clients", "-F", "#{client_name}"))
+        pane_id = tmux("display-message", "-p", "-t", "target", "#{pane_id}")
+        refs = Path("/tmp/flashpaste-codex-" + tmux("display-message", "-p", "#{pid}"))
+        binding = tmux("list-keys", "-T", "root", "C-v", ";", "unbind", "-n", "C-v")
+        subprocess.run(base + ["source-file", "-"], env=env, check=True,
+                       input=binding + "\n", text=True)
+        assert tmux("list-keys", "-T", "root", "C-v") == binding
+
+        def paste(kind):
+            tmux("set-environment", "-g", "FP_KIND", kind)
+            tmux("send-keys", "-K", "-c", client, "C-v")
+
+        out = tmp / "target"
+        start, end = b"\x1b[200~", b"\x1b[201~"
+        paste("text")
+        received = wait_for(lambda: out.read_bytes() if end in out.read_bytes() else None)
+        assert received == start + text + end, received
+        wait_for(lambda: not list(refs.glob("ref-*")))
+
+        out.write_bytes(b"")
+        paste("png")
+        received = wait_for(lambda: out.read_bytes() if end in out.read_bytes() else None)
+        assert received.startswith(start) and received.endswith(end), received
+        path, = shlex.split(received[len(start):-len(end)].decode())
+        assert Path(path).read_bytes() == png
+        wait_for(lambda: not list(refs.glob("ref-*")))
+
+        paste("unsupported")
+        fallback = tmp / "fallback"
+        wait_for(fallback.exists)
+        assert fallback.read_text().splitlines() == [pane_id]
+        out = tmp / "other"
+        assert not out.read_bytes()
+        tmux("switch-client", "-c", client, "-t", "other")
+        paste("text")
+        received = wait_for(lambda: out.read_bytes() if end in out.read_bytes() else None)
+        assert received == start + text + end, received
+        out.write_bytes(b"")
+        paste("png")
+        wait_for(lambda: len(fallback.read_text().splitlines()) == 2)
+        assert not out.read_bytes()
+        print("tmux Ctrl+V: text in both panes, PNG only in Codex, fallback and restored binding")
+    finally:
+        subprocess.run(base + ["kill-server"], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        if attached:
+            attached.wait(timeout=2)
+        os.close(slave)
+        os.close(master)
+        if refs and refs.is_dir():
+            for ref in refs.glob("ref-*"):
+                ref.unlink()
+            refs.rmdir()

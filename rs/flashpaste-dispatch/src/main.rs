@@ -190,23 +190,21 @@ fn fast_path(_pane: &str, _early_mime: &str) -> Result<()> {
     t!("fast-path before-unbind");
     // Hard-won fact #2: unbind BEFORE send-text so tmux doesn't catch
     // the synthesized \x16 byte and recursively re-invoke us.
-    if let Err(e) = tmux::unbind_ctrl_v() {
-        tracing::warn!("tmux unbind -n C-v failed: {e}");
-    }
+    let binding = tmux::unbind_ctrl_v()?;
     t!("fast-path after-unbind");
 
     // Hard-won fact #1: kitty @ send-text is the only transport that
     // triggers Claude Code's image-paste handler. We speak the kitty
     // RC protocol directly (avoiding the ~25ms python startup).
-    kitty_ipc::send_text_focused(&sock, b"\x16")?;
+    let delivery = kitty_ipc::send_text_focused(&sock, b"\x16");
     t!("fast-path after-send-text");
 
     // Hard-won fact #2 (rebind side): the rebind must be detached so
     // it survives this binary exiting. tmux::schedule_rebind uses
     // setsid via pre_exec.
-    if let Err(e) = tmux::schedule_rebind() {
+    if let Err(e) = tmux::schedule_rebind(binding) {
         tracing::warn!("schedule_rebind failed: {e}");
     }
     t!("fast-path exit");
-    Ok(())
+    delivery
 }
