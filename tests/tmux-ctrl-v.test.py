@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the shipped Ctrl+V binding on an isolated tmux server (Linux, tmux 3.8)."""
+"""Verify the shipped Ctrl+V and Ctrl+C bindings (Linux, tmux 3.4+)."""
 import base64
 import os
 from pathlib import Path
@@ -47,6 +47,7 @@ esac
 ctypes.CDLL(None).prctl(15, sys.argv[2].encode(), 0, 0, 0)
 tty.setraw(0)
 os.write(1, b"\\x1b[?2004h")
+os.write(1, b"flashpaste copy test")
 with open(sys.argv[1], "ab", buffering=0) as out:
     while True:
         out.write(os.read(0, 65536))
@@ -72,7 +73,7 @@ with open(sys.argv[1], "ab", buffering=0) as out:
             wait_for(out.exists)
         tmux("source-file", str(root / "examples/tmux.conf.snippet"))
         tmux("set", "-g", "@flashpaste-native-codex-image", "on")
-        attached = subprocess.Popen(base + ["attach", "-t", "target"], env=env,
+        attached = subprocess.Popen(base + ["-T", "clipboard", "attach", "-t", "target"], env=env,
                                     stdin=slave, stdout=slave, stderr=slave)
         client = wait_for(lambda: tmux("list-clients", "-F", "#{client_name}"))
         pane_id = tmux("display-message", "-p", "-t", "target", "#{pane_id}")
@@ -115,7 +116,38 @@ with open(sys.argv[1], "ab", buffering=0) as out:
         paste("png")
         wait_for(lambda: len(fallback.read_text().splitlines()) == 2)
         assert not out.read_bytes()
-        print("tmux Ctrl+V: text in both panes, PNG only in Codex, fallback and restored binding")
+
+        copy = tmp / "copied"
+        copier = tmp / "copy"
+        copier.write_text('#!/bin/sh\ncat >"$FP_TMP/copied"\n')
+        copier.chmod(0o700)
+        tmux("set", "-g", "@clip", str(copier))
+        os.set_blocking(master, False)
+        screen = bytearray()
+        selection = b"flashpaste copy test\n"
+
+        def clipboard_osc():
+            try:
+                screen.extend(os.read(master, 65536))
+            except BlockingIOError:
+                pass
+            return b"\x1b]52;;" + base64.b64encode(selection) + b"\x07" in screen
+
+        for mode, setting in (("vi", "on"), ("emacs", "off")):
+            tmux("set", "-w", "-t", "other", "mode-keys", mode)
+            tmux("set", "-g", "set-clipboard", setting)
+            tmux("copy-mode", "-t", "other")
+            tmux("send-keys", "-t", "other", "-X", "select-line")
+            tmux("send-keys", "-K", "-c", client, "C-c")
+            wait_for(lambda: tmux("display-message", "-p", "-t", "other", "#{pane_in_mode}") == "0")
+            if setting == "on":
+                wait_for(clipboard_osc)
+                assert not copy.exists()
+            else:
+                wait_for(lambda: copy.exists() and copy.read_bytes() == selection.removesuffix(b"\n"))
+        os.write(master, b"\x03")
+        wait_for(lambda: out.read_bytes() == b"\x03")
+        print("tmux Ctrl+V routing and fallback; Ctrl+C clipboard, fallback and normal pane passthrough")
     finally:
         subprocess.run(base + ["kill-server"], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)

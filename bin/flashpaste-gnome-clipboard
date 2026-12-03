@@ -1,8 +1,10 @@
 #!/usr/bin/python3
 """Write the live GNOME clipboard to FD 3; print only its payload kind."""
 import os
+import re
 import sys
-from pathlib import Path
+
+UNSAFE_TEXT = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 def valid_payload(kind, fd):
     size = os.fstat(fd).st_size
@@ -14,10 +16,7 @@ def valid_payload(kind, fd):
         content = os.pread(fd, size, 0).decode("utf-8")
     except UnicodeError:
         return False
-    return not any(
-        (ord(char) < 32 and char not in "\t\r\n") or 127 <= ord(char) < 160
-        for char in content
-    )
+    return UNSAFE_TEXT.search(content) is None
 
 
 def main():
@@ -28,7 +27,9 @@ def main():
 
     name = "org.flashpaste.Clipboard"
     try:
-        token = (Path(GLib.get_user_runtime_dir()) / "flashpaste-clipboard.token").read_text(encoding="ascii")
+        with open(os.path.join(GLib.get_user_runtime_dir(), "flashpaste-clipboard.token"),
+                  encoding="ascii") as token_file:
+            token = token_file.read()
         fd_list = Gio.UnixFDList.new()
         handle = fd_list.append(3)
         reply, _ = Gio.bus_get_sync(Gio.BusType.SESSION).call_with_unix_fd_list_sync(
