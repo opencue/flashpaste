@@ -32,7 +32,10 @@ cat >"$tmp/xclip" <<'END'
 #!/bin/sh
 case "$*" in
   "-selection clipboard -t TARGETS -o") printf '%s\n' "${X_TYPES:-}" ;;
-  "-selection clipboard -t image/png -o") write_png "${X_BYTES:-32}" ;;
+  "-selection clipboard -t image/png -o")
+    write_png "${X_BYTES:-32}"
+    if [ -n "${EXPOSE_REFS_DIR:-}" ]; then chmod 755 -- "$EXPOSE_REFS_DIR"; fi
+    ;;
   *) exit 2 ;;
 esac
 END
@@ -92,7 +95,7 @@ assert_probe() {
     local want=$1 got=0
     shift
     rm -f "$ref"
-    env "$@" "$probe" on 0 100 "$token" || got=$?
+    env "$@" "$probe" on 0 100 "$token" "${paste_mode:-}" || got=$?
     [[ $got = "$want" ]] || { echo "expected $want, got $got: $*" >&2; exit 1; }
     if [[ $want = 0 ]]; then
         [[ -f $(staged_path) ]] || exit 1
@@ -141,6 +144,14 @@ rm -- "$(staged_path)"
 ! env DISPLAY=:1 X_TYPES=image/png "$probe" on 1 100 "$token" || exit 1
 
 cache="$XDG_CACHE_HOME/flashpaste/codex-attachments"
+before=$(find "$cache" -maxdepth 1 -name '*.png' -printf '.' | wc -c)
+# A late permission change during the read must not leave a paste reference.
+paste_mode=clipboard assert_probe 1 DISPLAY=:1 X_TYPES=image/png X_BYTES=3147775 EXPOSE_REFS_DIR="$ref_dir"
+grep -q 'backend=x11 phase=reference-owner status=1' "$tmp/fallback.log"
+[[ $(find "$cache" -maxdepth 1 -name '*.png' -printf '.' | wc -c) == "$before" ]]
+chmod 700 "$ref_dir"
+paste_mode=clipboard assert_probe 0 DISPLAY=:1 X_TYPES=image/png X_BYTES=3147775
+
 assert_probe 0 DISPLAY=:1 X_TYPES=image/png
 first=$(staged_path)
 assert_probe 0 DISPLAY=:1 X_TYPES=image/png
