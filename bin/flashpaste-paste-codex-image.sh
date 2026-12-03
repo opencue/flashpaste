@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paste an immutable PNG path so Codex does not re-read the clipboard or
+# Paste an immutable PNG path so the agent does not re-read the clipboard or
 # decode and re-encode the full image on the interactive hot path.
 set -euo pipefail
 
@@ -9,8 +9,8 @@ case "${5:-}" in ""|screenshot|clipboard) ;; *) exit 1 ;; esac
 client_token=$4
 
 # The pane's current command can be "node" when Codex was launched through
-# npm or a task wrapper. Require Codex in the tty's foreground process group,
-# so a background agent in a shell or a Codex instance in another pane is
+# npm or a task wrapper. Require a supported agent in the foreground process group,
+# so a background agent in a shell or an agent instance in another pane is
 # not enough to bypass the normal dispatcher.
 # Reading only the foreground group's process tree avoids a machine-wide
 # proc scan (ps -t) on memory-constrained or heavily loaded hosts.
@@ -20,7 +20,7 @@ read_stat() {
     read -r _ _ group _ tty foreground _ <<<"${stat##*) }"
 }
 
-foreground_codex() {
+foreground_image_agent() {
     local proc=${FLASHPASTE_PROC_ROOT:-/proc} stat group tty foreground
     local pid=$1 target_group target_tty i child
     local -a queue children
@@ -32,7 +32,7 @@ foreground_codex() {
         pid=${queue[i]}
         read_stat "$pid" || continue
         [[ $tty == "$target_tty" && $group == "$target_group" && $foreground == "$target_group" ]] || continue
-        if [[ $stat == "$pid (codex) "* ]]; then
+        if [[ $stat == "$pid (codex) "* || $stat == "$pid (claude) "* ]]; then
             return 0
         fi
         children=()
@@ -46,11 +46,11 @@ foreground_codex() {
     return 1
 }
 
-# GNOME's plain text is useful in any pane; only Codex may receive a
-# staged PNG path. Non-Codex panes must not probe other image backends.
-codex=0
-if foreground_codex "$3"; then codex=1; fi
-[[ $codex == 1 || ${5:-} == clipboard ]] || exit 1
+# GNOME's plain text is useful in any pane; only supported agents may receive a
+# staged PNG path. Other panes must not probe other image backends.
+image_agent=0
+if foreground_image_agent "$3"; then image_agent=1; fi
+[[ $image_agent == 1 || ${5:-} == clipboard ]] || exit 1
 
 native_fallback() {
     # Report only metadata, never clipboard contents, filenames or MIME lists.
@@ -121,7 +121,7 @@ if [[ $backend == wayland && ${5:-} == clipboard ]]; then
     bridge=$(command -v flashpaste-gnome-clipboard) || :
 fi
 if [[ -z $bridge ]]; then
-    [[ $codex == 1 ]] && probe_clipboard || exit 1
+    [[ $image_agent == 1 ]] && probe_clipboard || exit 1
 fi
 
 umask 077
@@ -140,10 +140,10 @@ kind=
 if [[ -n $bridge ]]; then
     kind=$(timeout -k 0.05s 0.85s "$bridge" 3<>"$image" 2>/dev/null) || kind=
     if [[ $kind == png || $kind == text ]]; then
-        [[ $kind == text || $codex == 1 ]] || exit 1
+        [[ $kind == text || $image_agent == 1 ]] || exit 1
         backend=gnome
     else
-        [[ $codex == 1 ]] || exit 1
+        [[ $image_agent == 1 ]] || exit 1
         kind=
         probe_clipboard || exit 1
         # The compositor owns a duplicate of FD 3 and may finish writing
@@ -187,7 +187,7 @@ if [[ $kind != text ]]; then
     fi
     cache_check=
 fi
-[[ $kind == text ]] || foreground_codex "$3" || native_fallback pane-changed
+[[ $kind == text ]] || foreground_image_agent "$3" || native_fallback pane-changed
 
 # The synchronous tmux menu queue reads this client's reference before
 # processing another action from the same client. The reference names
