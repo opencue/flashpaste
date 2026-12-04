@@ -117,6 +117,12 @@ assert_probe 0 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png
 assert_probe 0 DISPLAY=:1 WAYLAND_DISPLAY=wayland-0 X_TYPES=image/png WL_TYPES=image/png
 assert_probe 0 DISPLAY=:1 X_TYPES=$'TARGETS\nimage/png\ntext/html'
 assert_probe 0 WAYLAND_DISPLAY=wayland-0 WL_TYPES=$'image/png\ntext/html;charset=utf-8'
+# Chrome's native "Copy image" includes Mozilla's URL metadata as well as HTML.
+chrome_image=$'text/x-moz-url\nchromium/x-source-url\nimage/png\ntext/html'
+assert_probe 0 DISPLAY=:1 X_TYPES="$chrome_image"
+assert_probe 0 WAYLAND_DISPLAY=wayland-0 WL_TYPES="$chrome_image"
+assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=$'text/x-moz-url\ntext/html'
+assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES="$chrome_image"$'\ntext/plain'
 assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=$'image/png\ntext/html\ntext/plain;charset=utf-8'
 assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=$'image/png\ntext/html\ntext/uri-list'
 assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=text/html

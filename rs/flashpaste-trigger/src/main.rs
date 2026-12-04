@@ -32,7 +32,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -107,10 +107,21 @@ struct Args {
     /// caller can fall back to wl-copy or another backend.
     #[arg(long)]
     stage_text: bool,
+    /// Read the live GNOME clipboard into FD 3 and print only its type.
+    #[arg(long)]
+    read_clipboard: bool,
 }
 
 fn main() -> ! {
     let args = Args::parse();
+
+    if args.read_clipboard {
+        std::process::exit(match read_clipboard_main() {
+            Ok(true) => 0,
+            Ok(false) => 2, // No read attempted: the old bridge may be used.
+            Err(_) => 1,
+        });
+    }
 
     if args.stage_text {
         // Decoupled path — no pane needed, no bash fallback. The caller
@@ -168,6 +179,77 @@ fn main() -> ! {
             exec_bash_fallback(&pane);
         }
     }
+}
+
+fn read_clipboard_main() -> Result<bool> {
+    let Ok(bus) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
+        return Ok(false);
+    };
+    let socket = socket_path();
+    if bus.is_empty()
+        || !socket
+            .parent()
+            .and_then(|path| path.metadata().ok())
+            .is_some_and(|meta| meta.uid() == Uid::current().as_raw() && meta.mode() & 0o077 == 0)
+    {
+        return Ok(false);
+    }
+    let Ok((_, caps)) = clipboard_request(&socket, json!({"op":"ping"}), 40) else {
+        return Ok(false);
+    };
+    if caps["gnome_clipboard"].as_bool() != Some(true) {
+        return Ok(false);
+    }
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/proc/self/fd/3")?;
+    let (stream, reply) = clipboard_request(
+        &socket,
+        json!({"op":"read_clipboard","session_bus":bus}),
+        1000, // GNOME gets 850 ms; leave room for IPC and scheduling.
+    )?;
+    if reply["unavailable"].as_bool() == Some(true) {
+        return Ok(false);
+    }
+    let kind = reply["kind"].as_str().context("missing clipboard kind")?;
+    let max = match kind {
+        "text" => 1024 * 1024,
+        "png" => 16 * 1024 * 1024,
+        _ => anyhow::bail!("no supported GNOME clipboard"),
+    };
+    let size = reply["bytes"]
+        .as_u64()
+        .filter(|n| (1..=max).contains(n))
+        .context("invalid clipboard length")?;
+    anyhow::ensure!(
+        std::io::copy(&mut stream.take(size), &mut output)? == size,
+        "short clipboard read"
+    );
+    println!("{kind}");
+    Ok(true)
+}
+
+fn clipboard_request(
+    socket: &Path,
+    request: Value,
+    timeout_ms: u64,
+) -> Result<(UnixStream, Value)> {
+    let mut stream = UnixStream::connect(socket)?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    stream.set_read_timeout(Some(Duration::from_millis(timeout_ms)))?;
+    let body = serde_json::to_vec(&request)?;
+    stream.write_all(&(body.len() as u32).to_le_bytes())?;
+    stream.write_all(&body)?;
+    let mut len = [0; 4];
+    stream.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    anyhow::ensure!(
+        (1..=4096).contains(&len),
+        "invalid clipboard response length"
+    );
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body)?;
+    Ok((stream, serde_json::from_slice(&body)?))
 }
 
 /// Per-invocation log written to `$FLASHPASTE_TRIGGER_LOG` or

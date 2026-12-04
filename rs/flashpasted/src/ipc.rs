@@ -4,6 +4,7 @@
 //! Wire format (matches `flashpaste-trigger/src/main.rs`):
 //!   request:  4-byte LE u32 length || JSON bytes
 //!   response: 4-byte LE u32 length || JSON bytes
+//!   successful read_clipboard adds exactly `bytes` payload bytes after JSON.
 //!
 //! Request body:
 //!   {"op":"paste","pane":"%4","ts":"..."}
@@ -87,6 +88,9 @@ enum Request {
         bytes_b64: String,
         #[allow(dead_code)]
         from: Option<String>,
+    },
+    ReadClipboard {
+        session_bus: String,
     },
     Ping,
 }
@@ -179,10 +183,45 @@ async fn handle_conn(state: Arc<SharedState>, mut stream: UnixStream) -> Result<
         Request::Paste { pane, .. } => handle_paste(&state, &pane, started).await,
         Request::Stage { image_path } => handle_stage(&state, &image_path).await,
         Request::StageText { bytes_b64, .. } => handle_stage_text(&state, &bytes_b64).await,
-        Request::Ping => json!({ "ok": true, "pong": true }),
+        Request::ReadClipboard { session_bus } => {
+            return read_clipboard(&mut stream, &session_bus).await
+        }
+        Request::Ping => {
+            json!({ "ok": true, "pong": true, "gnome_clipboard": cfg!(target_os = "linux") })
+        }
     };
     write_response(&mut stream, &response).await?;
     Ok(())
+}
+
+async fn read_clipboard(stream: &mut UnixStream, session_bus: &str) -> Result<()> {
+    // A clipboard read is more sensitive than staging or dispatch. Also
+    // don't serve another D-Bus session's clipboard via a shared socket.
+    if stream.peer_cred()?.uid() != nix::unistd::Uid::current().as_raw()
+        || session_bus.is_empty()
+        || std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(session_bus)
+    {
+        return write_response(stream, &json!({ "unavailable": true })).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok((kind, file, bytes)) = crate::gnome_clipboard::read().await {
+            // A client that stops reading must not keep the payload alive.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                write_response(stream, &json!({ "kind": kind, "bytes": bytes })).await?;
+                let mut payload = tokio::fs::File::from_std(file).take(bytes);
+                tokio::io::copy(&mut payload, stream)
+                    .await
+                    .context("write clipboard payload")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("clipboard response write timed out")??;
+            return Ok(());
+        }
+    }
+    write_response(stream, &json!({ "kind": "" })).await
 }
 
 async fn write_response(stream: &mut UnixStream, value: &Value) -> Result<()> {

@@ -85,8 +85,10 @@ export default class FlashPasteClipboard extends Extension {
             const selection = global.display.get_selection();
             const type = Meta.SelectionType.SELECTION_CLIPBOARD;
             const types = selection.get_mimetypes(type) ?? [];
+            // Chrome's Copy image offers a PNG, HTML and source URL
+            // metadata. The latter is not a plain-text copy.
             const hasOtherText = types.some(item => item.startsWith('text/') &&
-                item.split(';')[0] !== 'text/html');
+                item.split(';')[0] !== 'text/html' && item !== 'text/x-moz-url');
             const mime = TEXT.find(item => types.includes(item)) ??
                 (!hasOtherText && types.includes('image/png') ? 'image/png' : null);
             if (!mime) {
