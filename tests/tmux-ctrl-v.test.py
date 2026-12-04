@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Verify the shipped Ctrl+V and Ctrl+C bindings (Linux, tmux 3.4+)."""
 import base64
+import fcntl
 import os
 from pathlib import Path
 import pty
 import shlex
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 
 root = Path(__file__).resolve().parents[1]
@@ -47,6 +50,8 @@ esac
 ctypes.CDLL(None).prctl(15, sys.argv[2].encode(), 0, 0, 0)
 tty.setraw(0)
 os.write(1, b"\\x1b[?2004h")
+if sys.argv[2] == "codex":
+    os.write(1, b"\\x1b[?1002h\\x1b[?1006h")
 os.write(1, b"flashpaste copy test")
 with open(sys.argv[1], "ab", buffering=0) as out:
     while True:
@@ -64,6 +69,7 @@ with open(sys.argv[1], "ab", buffering=0) as out:
         return subprocess.check_output(base + list(args), env=env, text=True).strip()
 
     master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     attached = refs = None
     try:
         for pane in ("target", "other"):
@@ -89,6 +95,18 @@ with open(sys.argv[1], "ab", buffering=0) as out:
 
         out = tmp / "target"
         start, end = b"\x1b[200~", b"\x1b[201~"
+        # Drive the actual client input parser: send-keys -K would skip the
+        # Kitty repeat/release encodings that used to leak through to the app.
+        tmux("set", "-s", "extended-keys", "always")
+        tmux("set-environment", "-g", "FP_KIND", "text")
+        os.write(master, b"\x03\x16\x1b[118;5:2u\x1b[118;5:3u"
+                         b"\x1b[118:86;5:2u\x1b[118:86;5:3u\x07")
+        wait_for(lambda: out.read_bytes().endswith(b"\x07"))
+        received = out.read_bytes()
+        assert received == b"\x03" + start + text + end + b"\x07", received
+        wait_for(lambda: not list(refs.glob("ref-*")))
+        out.write_bytes(b"")
+
         paste("text")
         received = wait_for(lambda: out.read_bytes() if end in out.read_bytes() else None)
         assert received == start + text + end, received
@@ -106,6 +124,17 @@ with open(sys.argv[1], "ab", buffering=0) as out:
         fallback = tmp / "fallback"
         wait_for(fallback.exists)
         assert fallback.read_text().splitlines() == [pane_id]
+
+        # A custom menu on release must explicitly consume the press. The
+        # shipped multi-click guards must also keep subsequent presses out.
+        subprocess.run(base + ["source-file", "-"], env=env, text=True, check=True,
+                       input="bind -n MouseDown3Pane { }\nbind -n MouseUp3Pane { }\n")
+        wait_for(lambda: tmux("display", "-pt", pane_id, "#{mouse_any_flag}") == "1")
+        out.write_bytes(b"")
+        os.write(master, b"\x1b[<2;5;4M\x1b[<2;5;4m" * 3 + b"\x07")
+        wait_for(lambda: out.read_bytes().endswith(b"\x07"))
+        assert out.read_bytes() == b"\x07", out.read_bytes()
+
         out = tmp / "other"
         assert not out.read_bytes()
         tmux("switch-client", "-c", client, "-t", "other")
@@ -147,7 +176,7 @@ with open(sys.argv[1], "ab", buffering=0) as out:
                 wait_for(lambda: copy.exists() and copy.read_bytes() == selection.removesuffix(b"\n"))
         os.write(master, b"\x03")
         wait_for(lambda: out.read_bytes() == b"\x03")
-        print("tmux Ctrl+V routing and fallback; Ctrl+C clipboard, fallback and normal pane passthrough")
+        print("tmux clipboard routing, keyboard and mouse guards, copy and legacy fallback")
     finally:
         subprocess.run(base + ["kill-server"], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL)
