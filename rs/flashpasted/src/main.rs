@@ -18,6 +18,8 @@
 
 mod agent;
 mod clip_watch;
+#[cfg(target_os = "linux")]
+mod gnome_clipboard;
 mod inotify_watch;
 mod ipc;
 mod kitty;
