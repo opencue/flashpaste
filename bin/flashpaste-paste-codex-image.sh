@@ -59,14 +59,13 @@ native_fallback() {
 }
 
 has_pasteable_png() {
-    # Browsers can export an HTML representation of the copied image along
-    # with the PNG. Never read or insert the HTML. Leave real text, URLs and
-    # other text formats to the regular dispatcher.
+    # Chrome's Copy image adds HTML and Mozilla-style source URL metadata.
+    # Use only the PNG; real text or a URI list still takes precedence.
     local type found=1
     while IFS= read -r type; do
         case "$type" in
             image/png) found=0 ;;
-            text/html|text/html\;*) ;;
+            text/html|text/html\;*|text/x-moz-url) ;;
             text/*|UTF8_STRING|STRING|TEXT|COMPOUND_TEXT) return 1 ;;
         esac
     done <<<"$1"
