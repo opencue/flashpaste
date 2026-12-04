@@ -197,7 +197,18 @@ cat >"$tmp/flashpaste-gnome-clipboard" <<'END'
 case "${BRIDGE_KIND:-}" in
     png) . "$TEST_TMP/png-fixture"; write_png 80 >&3; printf 'png\n' ;;
     text) cat "$TEST_TMP/live-text" >&3; printf 'text\n' ;;
+    retry-text)
+        if [ ! -e "$TEST_TMP/bridge-retried" ]; then
+            : >"$TEST_TMP/bridge-retried"
+            printf 'This rejected transfer must not appear in the paste.' >&3
+            exit 1
+        fi
+        cat "$TEST_TMP/live-text" >&3
+        printf 'text\n'
+        ;;
     late)
+        [ ! -e "$TEST_TMP/bridge-pending" ] || exit 1
+        : >"$TEST_TMP/bridge-pending"
         (
             while [ ! -e "$TEST_TMP/fallback-wrote" ]; do sleep .01; done
             printf 'late write' >&3
@@ -224,6 +235,10 @@ env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false DISPLAY=:1 \
     X_TYPES=image/png BRIDGE_KIND=text "$probe" on 0 100 "$token" clipboard
 cmp "$tmp/live-text" "$ref"
 [[ $(stat -c '%a' "$ref") = 600 ]]
+rm -- "$ref"
+env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false DISPLAY=:1 \
+    X_TYPES=image/png BRIDGE_KIND=retry-text "$probe" on 0 100 "$token" clipboard
+cmp "$tmp/live-text" "$ref"
 ! env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=text \
     "$probe" on 0 100 "$token" || exit 1 # old menu must never leave a text reference
 env WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png BRIDGE_KIND=late "$probe" on 0 100 "$token" clipboard
