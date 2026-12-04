@@ -138,18 +138,24 @@ trap 'if [[ -n $cache_check ]]; then wait "$cache_check" || :; fi; rm -f -- "$im
 # Leave one extra KiB so even a truncated oversized write fails the size check.
 kind=
 if [[ -n $bridge ]]; then
-    kind=$(timeout -k 0.05s 0.85s "$bridge" 3<>"$image" 2>/dev/null) || kind=
-    if [[ $kind == png || $kind == text ]]; then
-        [[ $kind == text || $image_agent == 1 ]] || exit 1
-        backend=gnome
-    else
-        [[ $image_agent == 1 ]] || exit 1
+    for budget in 0.85s 0.25s; do
+        # An in-flight transfer or a fresh selection can make the bridge
+        # return empty briefly. Retry once before giving up on native paste.
+        [[ $budget == 0.85s ]] || sleep 0.05
+        kind=$(timeout -k 0.05s "$budget" "$bridge" 3<>"$image" 2>/dev/null) || kind=
+        if [[ $kind == png || $kind == text ]]; then
+            [[ $kind == text || $image_agent == 1 ]] || exit 1
+            backend=gnome
+            break
+        fi
         kind=
-        probe_clipboard || exit 1
         # The compositor owns a duplicate of FD 3 and may finish writing
-        # after our client times out. Never give the fallback that inode.
+        # after a timeout. Neither the retry nor the fallback can reuse it.
         unlink -- "$image" || native_fallback cache-unlink "$?"
         image=$(mktemp --suffix=.png "$dir/image.XXXXXXXX") || native_fallback cache-create "$?"
+    done
+    if [[ -z $kind ]]; then
+        [[ $image_agent == 1 ]] && probe_clipboard || exit 1
     fi
 fi
 if [[ -z $kind ]]; then
