@@ -135,7 +135,8 @@ cache_check=
 trap 'if [[ -n $cache_check ]]; then wait "$cache_check" || :; fi; rm -f -- "$image"' EXIT
 read_gnome_clipboard() {
     [[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/flashpaste.sock" ]] || return 2
-    timeout -k 0.05s 0.85s flashpaste-trigger --read-clipboard
+    # Allow the trigger's 1 s socket read plus its capability check.
+    timeout -k 0.05s 1.10s flashpaste-trigger --read-clipboard
 }
 kind=
 if [[ -n $bridge ]]; then

@@ -19,7 +19,9 @@ static SESSION: OnceCell<Connection> = OnceCell::const_new();
 pub async fn read() -> Result<(&'static str, File, u64)> {
     // The D-Bus service may reload independently; keep the connection,
     // not its owner, auth token, or clipboard contents.
-    tokio::time::timeout(Duration::from_millis(750), read_selection()).await?
+    // Keep the legacy bridge's 850 ms budget; the trigger allows extra time
+    // for the socket response.
+    tokio::time::timeout(Duration::from_millis(850), read_selection()).await?
 }
 
 async fn read_selection() -> Result<(&'static str, File, u64)> {

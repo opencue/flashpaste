@@ -207,9 +207,17 @@ async fn read_clipboard(stream: &mut UnixStream, session_bus: &str) -> Result<()
     #[cfg(target_os = "linux")]
     {
         if let Ok((kind, file, bytes)) = crate::gnome_clipboard::read().await {
-            write_response(stream, &json!({ "kind": kind, "bytes": bytes })).await?;
-            let mut payload = tokio::fs::File::from_std(file).take(bytes);
-            tokio::io::copy(&mut payload, stream).await?;
+            // A client that stops reading must not keep the payload alive.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                write_response(stream, &json!({ "kind": kind, "bytes": bytes })).await?;
+                let mut payload = tokio::fs::File::from_std(file).take(bytes);
+                tokio::io::copy(&mut payload, stream)
+                    .await
+                    .context("write clipboard payload")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("clipboard response write timed out")??;
             return Ok(());
         }
     }

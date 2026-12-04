@@ -4,10 +4,12 @@
 Run: python3 tests/gnome-clipboard-daemon.test.py DAEMON TRIGGER [samples]
 """
 import contextlib
+import json
 import os
 from pathlib import Path
 import random
 import select
+import socket
 import statistics
 import struct
 import subprocess
@@ -40,8 +42,11 @@ def mock(runtime):
                         (runtime / "kind").read_text())
             with os.fdopen(fd, "wb") as stream:
                 stream.write((runtime / "payload").read_bytes())
-            if kind == "slow":
-                time.sleep(.9)
+            if kind == "delayed-text":
+                time.sleep(.78)
+                kind = "text"
+            elif kind == "slow":
+                time.sleep(1.05)
                 kind = ""
         invocation.return_value(GLib.Variant("(s)", (kind,)))
 
@@ -91,7 +96,7 @@ def run(daemon, trigger, samples):
         log = runtime / "reads"
         log.touch()
         target = runtime / "result"
-        socket = runtime / "flashpaste.sock"
+        socket_path = runtime / "flashpaste.sock"
         image = png_fixture()
         native = [trigger, "--read-clipboard"]
         legacy = [ROOT / "bin/flashpaste-gnome-clipboard"]
@@ -124,12 +129,12 @@ def run(daemon, trigger, samples):
             assert service.stdout.readline() == b"ready\n"
             check(native, None, code=2, reads=0)
             with worker(daemon, "--no-x11", "--no-wayland", "--no-inotify", "--socket",
-                        socket, env=env, stdout=subprocess.DEVNULL):
+                        socket_path, env=env, stdout=subprocess.DEVNULL):
                 for _ in range(200):
-                    if socket.is_socket():
+                    if socket_path.is_socket():
                         break
                     time.sleep(.01)
-                assert socket.is_socket(), "daemon failed to start"
+                assert socket_path.is_socket(), "daemon failed to start"
                 text = "Első sor\tforint\r\nMásodik sor".encode()
                 clipboard("text", text)
                 cold = check(native, ("text", text))
@@ -161,7 +166,9 @@ def run(daemon, trigger, samples):
                         "PATH": f"{bindir}:{env['PATH']}", "WAYLAND_DISPLAY": "test-not-a-display",
                         "FLASHPASTE_PROC_ROOT": str(runtime), "FLASHPASTE_REAL_WL_PASTE": "/bin/false",
                     }
-                    for kind, content, status in [("text", text, 0), ("", b"", 1), ("slow", b"", 1)]:
+                    for kind, content, status in [
+                        ("text", text, 0), ("delayed-text", text, 0), ("", b"", 1), ("slow", b"", 1),
+                    ]:
                         clipboard(kind, content)
                         before = log.stat().st_size
                         assert subprocess.run(shell, env=shell_env, timeout=3).returncode == status
@@ -172,10 +179,23 @@ def run(daemon, trigger, samples):
                 finally:
                     ref.unlink(missing_ok=True)
                     refs.rmdir()
-                # Let the mock finish its deliberately late reply before timing.
-                if samples:
-                    time.sleep(.25)
-                print("PASS: text, PNG, changed selection/token, invalid payloads, private session, single read")
+                # The mock processes requests serially. Let its late reply
+                # finish before trying an unrelated clipboard request.
+                time.sleep(.35)
+                clipboard("png", b"x" * (16 * 1024 * 1024))
+                request = json.dumps({
+                    "op": "read_clipboard", "session_bus": env["DBUS_SESSION_BUS_ADDRESS"],
+                }).encode()
+                with socket.socket(socket.AF_UNIX) as stalled:
+                    stalled.settimeout(3)
+                    stalled.connect(str(socket_path))
+                    stalled.sendall(struct.pack("<I", len(request)) + request)
+                    with stalled.makefile("rb") as reader:
+                        size, = struct.unpack("<I", reader.read(4))
+                        assert json.loads(reader.read(size))["bytes"] == 16 * 1024 * 1024
+                        time.sleep(1.25)
+                        assert len(reader.read()) < 16 * 1024 * 1024, "write outlived its deadline"
+                print("PASS: text, PNG, delayed single read, write deadline, invalid payloads, private session")
                 if samples:
                     print(f"Native first call: {cold:.1f} ms")
                     for kind, content in [("text", text), ("png", image)]:

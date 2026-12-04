@@ -206,7 +206,7 @@ fn read_clipboard_main() -> Result<bool> {
     let (stream, reply) = clipboard_request(
         &socket,
         json!({"op":"read_clipboard","session_bus":bus}),
-        800,
+        1000, // GNOME gets 850 ms; leave room for IPC and scheduling.
     )?;
     if reply["unavailable"].as_bool() == Some(true) {
         return Ok(false);
