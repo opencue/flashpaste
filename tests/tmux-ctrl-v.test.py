@@ -6,13 +6,16 @@ import os
 from pathlib import Path
 import pty
 import shlex
+import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import time
 
 root = Path(__file__).resolve().parents[1]
+samples = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 text = "Facebook próba — árvíztűrő\n".encode()
 png = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4a/wfAAQAAhAO"
@@ -37,7 +40,7 @@ with tempfile.TemporaryDirectory() as directory:
 case "$FP_KIND" in
     text) cat "$FP_TMP/clipboard.txt" >&3; echo text ;;
     png) cat "$FP_TMP/clipboard.png" >&3; echo png ;;
-    *) exit 1 ;;
+    *) echo read >>"$FP_TMP/failed-reads"; exit 1 ;;
 esac
 """)
     trigger = tmp / "flashpaste-trigger"
@@ -46,19 +49,28 @@ esac
         stub.chmod(0o700)
 
     reader = tmp / "reader.py"
-    reader.write_text("""import ctypes, os, sys, tty
+    reader.write_text("""import ctypes, os, sys, time, tty
 ctypes.CDLL(None).prctl(15, sys.argv[2].encode(), 0, 0, 0)
 tty.setraw(0)
 os.write(1, b"\\x1b[?2004h")
 if sys.argv[2] == "codex":
     os.write(1, b"\\x1b[?1002h\\x1b[?1006h")
 os.write(1, b"flashpaste copy test")
-with open(sys.argv[1], "ab", buffering=0) as out:
+with open(sys.argv[1], "ab", buffering=0) as out, open(sys.argv[1] + ".arrivals", "a", buffering=1) as arrivals:
+    tail = b""
     while True:
-        out.write(os.read(0, 65536))
+        data = os.read(0, 65536)
+        received = time.monotonic_ns()
+        out.write(data)
+        combined = tail + data
+        marker = b"\\x1b[201~"
+        for _ in range(combined.count(marker)):
+            print(received, file=arrivals)
+        tail = combined[-(len(marker) - 1):]
 """)
     env = dict(os.environ, PATH=f"{tmp}:{root / 'bin'}:{os.environ['PATH']}",
                TERM="xterm-256color", FP_TMP=str(tmp), XDG_CACHE_HOME=str(tmp / "cache"),
+               XDG_RUNTIME_DIR=str(tmp),
                WAYLAND_DISPLAY="fixture", FLASHPASTE_REAL_WL_PASTE="/bin/false",
                DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
     for key in ("TMUX", "TMUX_PANE", "DISPLAY"):
@@ -72,9 +84,8 @@ with open(sys.argv[1], "ab", buffering=0) as out:
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     attached = refs = None
     try:
-        for pane in ("target", "other"):
+        for pane, name in (("target", "codex"), ("claude", "claude"), ("other", "plain-shell")):
             out = tmp / pane
-            name = "codex" if pane == "target" else "plain-shell"
             tmux("new-session", "-ds", pane, "python3", str(reader), str(out), name)
             wait_for(out.exists)
         tmux("source-file", str(root / "examples/tmux.conf.snippet"))
@@ -119,11 +130,69 @@ with open(sys.argv[1], "ab", buffering=0) as out:
         path, = shlex.split(received[len(start):-len(end)].decode())
         assert Path(path).read_bytes() == png
         wait_for(lambda: not list(refs.glob("ref-*")))
+        out.write_bytes(b"")
 
-        paste("unsupported")
+        # Alternate destinations and replace the clipboard immediately before
+        # the physical key. Compare the full pane stream, not just its prefix.
+        repetitions = samples or 1
+        durations = {}
+        for agent, pane in (("codex", "target"), ("claude", "claude")):
+            tmux("switch-client", "-c", client, "-t", pane)
+            dest = tmp / pane
+            arrivals = tmp / (pane + ".arrivals")
+            for kind in ("text", "png"):
+                tmux("set-environment", "-g", "FP_KIND", kind)
+                for i in range(repetitions):
+                    dest.write_bytes(b"")
+                    arrivals.write_bytes(b"")
+                    if kind == "text":
+                        fresh = f"{agent}: current clipboard {i}\n".encode()
+                        (tmp / "copy-next.txt").write_bytes(fresh)
+                        (tmp / "copy-next.txt").replace(tmp / "clipboard.txt")
+                    began = time.monotonic_ns()
+                    os.write(master, b"\x16\x1b[118;5:2u\x1b[118;5:3u\x07")
+                    wait_for(lambda: dest.read_bytes().endswith(b"\x07"))
+                    result = dest.read_bytes()
+                    assert result.count(start) == result.count(end) == 1, result
+                    body = result[len(start):-len(end + b"\x07")]
+                    if kind == "png":
+                        image_path, = shlex.split(body.decode())
+                        assert Path(image_path).read_bytes() == png
+                    else:
+                        assert result == start + fresh + end + b"\x07", result
+                    timing = arrivals.read_text().splitlines()
+                    assert len(timing) == 1, timing
+                    durations.setdefault((agent, kind), []).append((int(timing[0]) - began) / 1e6)
+                    wait_for(lambda: not list(refs.glob("ref-*")))
+            sibling = tmp / ("claude" if pane == "target" else "target")
+            assert sibling.read_bytes() == b""
+            dest.write_bytes(b"")
+        (tmp / "clipboard.txt").write_bytes(text)
+        if samples:
+            for (agent, kind), values in durations.items():
+                ranked = sorted(values)
+                p95 = ranked[(len(ranked) * 95 + 99) // 100 - 1]
+                print(f"{agent:6} {kind:4} key→pane n={len(values)} p50={statistics.median(values):.1f} ms p95={p95:.1f} ms")
+        tmux("switch-client", "-c", client, "-t", "target")
+
+        def clipboard_errors():
+            return sum(line.endswith(" message: Clipboard is empty or unavailable")
+                       for line in tmux("show-messages").splitlines())
+
+        messages_before = clipboard_errors()
+        tmux("set-environment", "-g", "FP_KIND", "unsupported")
+        os.write(master, b"\x16\x1b[118;5:2u\x1b[118;5:3u\x07")
         fallback = tmp / "fallback"
+        wait_for(lambda: out.read_bytes().endswith(b"\x07"))
+        assert not fallback.exists(), "an unavailable live selection must not enter the stale fallback"
+        assert out.read_bytes() == b"\x07"
+        assert clipboard_errors() == messages_before + 1
+        assert (tmp / "failed-reads").read_text().splitlines() == ["read"]
+        tmux("set", "-g", "@flashpaste-native-codex-image", "off")
+        paste("unsupported")
         wait_for(fallback.exists)
         assert fallback.read_text().splitlines() == [pane_id]
+        tmux("set", "-g", "@flashpaste-native-codex-image", "on")
 
         # A custom menu on release must explicitly consume the press. The
         # shipped multi-click guards must also keep subsequent presses out.
@@ -142,6 +211,7 @@ with open(sys.argv[1], "ab", buffering=0) as out:
         received = wait_for(lambda: out.read_bytes() if end in out.read_bytes() else None)
         assert received == start + text + end, received
         out.write_bytes(b"")
+        tmux("set", "-g", "@flashpaste-native-codex-image", "off")
         paste("png")
         wait_for(lambda: len(fallback.read_text().splitlines()) == 2)
         assert not out.read_bytes()

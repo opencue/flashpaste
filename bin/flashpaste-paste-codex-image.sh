@@ -5,7 +5,14 @@ set -euo pipefail
 
 [[ ${1:-} == on && ${2:-} == 0 && ${3:-} =~ ^[1-9][0-9]*$ ]] || exit 1
 [[ ${4:-} =~ ^[1-9][0-9]*-[1-9][0-9]*$ ]] || exit 1
-case "${5:-}" in ""|screenshot|clipboard) ;; *) exit 1 ;; esac
+mode=${5:-}
+strict=0
+case "$mode" in
+    clipboard-live) mode=clipboard; strict=1 ;;
+    ""|screenshot|clipboard) ;;
+    *) exit 1 ;;
+esac
+failure=1
 client_token=$4
 
 # The pane's current command can be "node" when Codex was launched through
@@ -50,12 +57,12 @@ foreground_image_agent() {
 # staged PNG path. Other panes must not probe other image backends.
 image_agent=0
 if foreground_image_agent "$3"; then image_agent=1; fi
-[[ $image_agent == 1 || ${5:-} == clipboard ]] || exit 1
+[[ $image_agent == 1 || $mode == clipboard ]] || exit 1
 
 native_fallback() {
     # Report only metadata, never clipboard contents, filenames or MIME lists.
     logger -t flashpaste-native -- "client=$client_token backend=$backend phase=$1 status=${2:-1}" 2>/dev/null || :
-    exit 1
+    exit "$failure"
 }
 
 has_pasteable_png() {
@@ -72,7 +79,7 @@ has_pasteable_png() {
     return "$found"
 }
 
-if [[ ${5:-} == screenshot ]]; then
+if [[ $mode == screenshot ]]; then
     # This explicit menu action selects a saved screenshot, not the clipboard.
     # Don't open a Wayland surface or fall back to another clipboard path.
     backend=screenshot
@@ -110,15 +117,18 @@ probe_clipboard() {
     types=$(timeout -k 0.05s 0.10s "${probe_types[@]}" 2>/dev/null) || {
         status=$?
         case $status in 124|137) native_fallback probe-types "$status" ;; esac
-        exit 1 # e.g. no clipboard selection; normal, don't log every text paste
+        return 1 # e.g. no clipboard selection; normal, don't log every text paste
     }
     has_pasteable_png "$types"
 }
 
 bridge=
-if [[ $backend == wayland && ${5:-} == clipboard ]]; then
+if [[ $backend == wayland && $mode == clipboard ]]; then
     bridge=$(command -v flashpaste-gnome-clipboard) || :
 fi
+# A failed live GNOME read must never fall back to staged data or replay ^V.
+# Exit 3 lets the tmux binding report the failure once, without retrying.
+if [[ $strict == 1 && -n $bridge ]]; then failure=3; fi
 if [[ -z $bridge ]]; then
     [[ $image_agent == 1 ]] && probe_clipboard || exit 1
 fi
@@ -142,8 +152,8 @@ kind=
 if [[ -n $bridge ]]; then
     status=0
     kind=$(read_gnome_clipboard 3<>"$image" 2>/dev/null) || status=$?
-    # Keep the existing retry only for installations without native support.
-    # An empty selection or timeout from a supported daemon is not retried.
+    # Keep the legacy retry for old callers without native support. The
+    # strict live route makes one compositor-bridge attempt instead.
     case $status in
         2|127)
             for budget in 0.85s 0.25s; do
@@ -153,16 +163,17 @@ if [[ -n $bridge ]]; then
                 # The compositor may still hold the previous FD.
                 unlink -- "$image" || native_fallback cache-unlink "$?"
                 image=$(mktemp --suffix=.png "$dir/image.XXXXXXXX") || native_fallback cache-create "$?"
+                [[ $strict == 0 ]] || break
             done
             ;;
         0) ;;
         *) kind= ;;
     esac
     if [[ $kind == png || $kind == text ]]; then
-        [[ $kind == text || $image_agent == 1 ]] || exit 1
+        [[ $kind == text || $image_agent == 1 ]] || exit "$failure"
         backend=gnome
     else
-        [[ $image_agent == 1 ]] || exit 1
+        [[ $image_agent == 1 ]] || exit "$failure"
         kind=
         # The compositor owns a duplicate of FD 3 and may finish writing
         # after a timeout. The fallback must not reuse it.
@@ -170,7 +181,7 @@ if [[ -n $bridge ]]; then
         image=$(mktemp --suffix=.png "$dir/image.XXXXXXXX") || native_fallback cache-create "$?"
     fi
     if [[ -z $kind ]]; then
-        [[ $image_agent == 1 ]] && probe_clipboard || exit 1
+        [[ $image_agent == 1 ]] && probe_clipboard || exit "$failure"
     fi
 fi
 if [[ -z $kind ]]; then
