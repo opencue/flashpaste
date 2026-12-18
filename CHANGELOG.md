@@ -12,6 +12,8 @@ Release-tag policy: every `vX.Y` commit on `main` must be tagged and have a matc
 
 ### Added
 
+- Opt-in copy-on-select: `FLASHPASTE_PRIMARY_TO_CLIPBOARD=1` makes the daemon watch the PRIMARY selection (XFixes, event-driven, via XWayland) and stage its text so the existing CLIPBOARD owners serve it. Fixes stale Ctrl+V in gnome-terminal/VTE, where Ctrl+C is SIGINT and a mouse selection never reaches CLIPBOARD. Text only, 1 MiB cap, off by default.
+- `examples/tmux.conf.snippet`: gnome-terminal / VTE clients get `mouse off` for their session (kitty clients keep `mouse on`), plus an explicit mouse-tracking reset and alternate-scroll off on attach/focus. tmux did not drop the terminal's mouse tracking by itself, so VTE never saw the drag; now its own selection, Ctrl+Shift+C and Ctrl+click links work.
 - `flashpaste-keybindings-check.sh`: `UNBOUND` keyword in `keybindings.canonical` asserts a key must NOT be bound on a surface (previously only positive "must contain" rules existed).
 - `kitty-paste-router.sh` now traces to the shared clipboard-pipeline log (`paste-router` tag: invoked / suppressed / fallthrough / pane-resolved / done / image-fallback), closing the observability gap that made this regression invisible — the router was the only paste path that wrote no logs.
 

@@ -32,6 +32,20 @@ bind -T copy-mode C-c if-shell -F "#{&&:#{m:*clipboard*,#{client_termfeatures}},
 bind -n DoubleClick1Pane select-pane \; copy-mode -M \; send-keys -X select-word \; send-keys -X copy-selection-no-clear
 bind -n TripleClick1Pane select-pane \; copy-mode -M \; send-keys -X select-line \; send-keys -X copy-selection-no-clear
 
+# >>> flashpaste-vte-mouse >>>
+# Plain terminals (gnome-terminal / VTE) do their own text selection, Ctrl+Shift+C
+# copy and Ctrl+click links, so tmux must not grab the mouse there. Kitty clients
+# keep the global `mouse on` and the bindings above, untouched. Pair with
+# FLASHPASTE_PRIMARY_TO_CLIPBOARD=1 on flashpasted so a VTE mouse selection
+# lands on CLIPBOARD (Ctrl+C is SIGINT there) and Ctrl+V pastes it.
+# `\e[?1007l` turns off VTE's alternate-scroll, otherwise the wheel would send
+# Up/Down arrows into the app (Claude Code prompt history) once tmux stops
+# handling it. Scrollback in VTE: prefix + [ then PgUp/PgDn.
+set-hook -g client-attached[90]        'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+set-hook -g client-session-changed[90] 'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+set-hook -g client-focus-in[90]        'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+# <<< flashpaste-vte-mouse <<<
+
 # Kitty can report Ctrl+V repeat/release as separate CSI-u sequences.
 # Consume both variants so one press uses FlashPaste, not also the app's
 # clipboard reader. Older terminals continue to use the normal C-v binding.

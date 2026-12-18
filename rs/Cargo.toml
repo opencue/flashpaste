@@ -23,7 +23,7 @@ rust-version = "1.75"
 # clipboard / wayland / x11
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 wl-clipboard-rs = "0.9"
-x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "xfixes"] }
 
 # fs watch + io
 notify = "6"
