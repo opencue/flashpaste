@@ -218,9 +218,14 @@ fn should_stage_primary_text(current: &Option<StagedSelection>, new_bytes: &[u8]
             // (single click, focus switch, notification interaction) must not
             // clobber it. After the window a deliberate drag-select stages
             // normally, restoring the expected clipboard-replace UX.
+            //
+            // On a large backward clock jump (skew >= IMAGE_PROTECTION_SECS) we
+            // drop the protection — the image is effectively stranded in the
+            // future and would block staging indefinitely. A small skew (< 15 s)
+            // keeps protection to avoid spurious clobbering.
             match img.captured_at.elapsed() {
                 Ok(age) => age.as_secs() >= IMAGE_PROTECTION_SECS,
-                Err(_) => false, // clock skewed forward; stay protected
+                Err(e) => e.duration().as_secs() >= IMAGE_PROTECTION_SECS,
             }
         }
         None => true,

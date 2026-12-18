@@ -20,7 +20,7 @@ use flashpaste_common::compress;
 use inotify::{EventMask, Inotify, WatchMask};
 use tracing::{debug, error, info, warn};
 
-use crate::state::{SharedState, StagedImage};
+use crate::state::{SharedState, StagedImage, StagedSelection};
 
 pub fn spawn_watcher(state: Arc<SharedState>) {
     let Some(dir) = state.config.screenshots_dir.clone() else {
@@ -217,6 +217,33 @@ fn run_watcher(
                 }
             }
 
+            // Don't let a stale CLOSE_WRITE for an older file clobber a newer
+            // staged image. This can happen when two screenshots are taken in
+            // quick succession: A is early-staged (IN_MODIFY), B is staged via
+            // its own CLOSE_WRITE, then A's CLOSE_WRITE arrives — without this
+            // guard A would overwrite B.
+            //
+            // Rule: for CLOSE_WRITE / MOVED_TO events, skip if the currently
+            // staged image has a captured_at timestamp that is strictly newer
+            // than the incoming file's mtime. We only apply this to non-MODIFY
+            // events; the IN_MODIFY early-stage path always refers to the file
+            // currently being written and must not be gated this way.
+            if !is_modify {
+                let file_mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                if let Some(StagedSelection::Image(ref staged)) = state.staged_snapshot_blocking() {
+                    if staged.captured_at > file_mtime {
+                        debug!(
+                            path = %path.display(),
+                            "CLOSE_WRITE: staged image is newer than this file, skipping stale event"
+                        );
+                        continue;
+                    }
+                }
+            }
+
             // ── Fast path: stage RAW bytes immediately, compress later.
             //
             // User feedback (2026-05-19): "screenshot has big delay, can
@@ -353,58 +380,46 @@ fn run_watcher(
     }
 }
 
-/// Check whether an image file on disk appears complete by first reading its
-/// magic bytes to identify the format, then checking the format-specific
-/// terminal marker.
+/// Check whether an image file on disk appears complete by peeking at its
+/// terminal marker — **PNG only**.
 ///
-/// - **PNG** (`\x89PNG` magic): requires the 12-byte IEND chunk as the final
-///   bytes (`00 00 00 00 49 45 4E 44 AE 42 60 82`). The JPEG EOI (`FF D9`)
-///   is never used for PNG files, preventing a partially written PNG that
-///   happens to end in `FF D9` from being mistaken for complete.
-/// - **JPEG** (`\xFF\xD8` SOI): requires the 2-byte EOI marker (`FF D9`) at
-///   the end.
-/// - Anything else (magic not recognised, or file too short): `Ok(false)` —
-///   fall back to waiting for `IN_CLOSE_WRITE`.
+/// - **PNG** (`\x89PNG` magic): `Ok(true)` iff the last 12 bytes are the
+///   IEND chunk (`00 00 00 00 49 45 4E 44 AE 42 60 82`).
+/// - **JPEG** and every other format: `Ok(false)` unconditionally — JPEG's
+///   `FF D9` EOI can appear inside EXIF thumbnail data well before the real
+///   end of file, so early detection is unreliable. These wait for the
+///   definitive `IN_CLOSE_WRITE` event.
+/// - File too short: `Ok(false)`.
 ///
-/// We read the first 4 bytes (magic) and the last 12 bytes (tail) only;
-/// for large files the two reads never overlap. Returns `Err` only for real
-/// I/O errors; `Ok(false)` covers all "not yet complete" cases.
+/// Returns `Err` only for real I/O errors; `Ok(false)` covers every "not
+/// yet complete" or "wrong format" case.
 fn is_image_file_complete(p: &Path) -> std::io::Result<bool> {
     let mut f = std::fs::File::open(p)?;
     let len = f.metadata()?.len();
 
-    // Need at least 4 bytes to read the magic signature.
+    // Need at least 4 bytes to read the PNG magic signature.
     if len < 4 {
         return Ok(false);
     }
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)?;
 
-    if magic == [0x89, b'P', b'N', b'G'] {
-        // PNG: the last 12 bytes must be the IEND chunk exactly.
-        if len < 12 {
-            return Ok(false);
-        }
-        f.seek(SeekFrom::End(-12))?;
-        let mut tail = [0u8; 12];
-        f.read_exact(&mut tail)?;
-        const PNG_IEND: [u8; 12] = [
-            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        Ok(tail == PNG_IEND)
-    } else if magic[0] == 0xFF && magic[1] == 0xD8 {
-        // JPEG: last 2 bytes must be EOI (FF D9).
-        if len < 4 {
-            return Ok(false);
-        }
-        f.seek(SeekFrom::End(-2))?;
-        let mut eoi = [0u8; 2];
-        f.read_exact(&mut eoi)?;
-        Ok(eoi == [0xFF, 0xD9])
-    } else {
-        // Unrecognised format or magic not yet written — wait for CLOSE_WRITE.
-        Ok(false)
+    if magic != [0x89, b'P', b'N', b'G'] {
+        // Not a PNG — wait for CLOSE_WRITE.
+        return Ok(false);
     }
+
+    // PNG: the last 12 bytes must be the IEND chunk exactly.
+    if len < 12 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-12))?;
+    let mut tail = [0u8; 12];
+    f.read_exact(&mut tail)?;
+    const PNG_IEND: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    Ok(tail == PNG_IEND)
 }
 
 fn is_image_path(p: &Path) -> bool {
@@ -497,14 +512,18 @@ mod tests {
     use std::time::SystemTime;
 
     /// Return a unique temporary directory for this test invocation.
-    /// Uses pid + nanoseconds-since-epoch so parallel test runs don't collide.
+    /// Uses pid + nanoseconds-since-epoch + a per-process counter so that
+    /// rapid parallel test runs in the same process cannot collide.
     fn unique_tmp_dir() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let ns = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos();
         let dir =
-            std::env::temp_dir().join(format!("fp_inotify_test_{}_{}", std::process::id(), ns));
+            std::env::temp_dir().join(format!("fp_inotify_test_{}_{}_{n}", std::process::id(), ns));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -562,13 +581,17 @@ mod tests {
     }
 
     #[test]
-    fn complete_jpeg_detected() {
+    fn jpeg_always_waits_for_close_write() {
+        // JPEG early detection is disabled: FF D9 can appear inside an EXIF
+        // thumbnail before the actual end of file, making it unreliable.
+        // is_image_file_complete must return false for JPEG even when the
+        // terminal EOI is present — the daemon waits for IN_CLOSE_WRITE.
         let dir = unique_tmp_dir();
         let mut bytes = JPEG_MAGIC.to_vec();
         bytes.extend_from_slice(&[0xAB; 100]);
         bytes.extend_from_slice(JPEG_EOI);
         let p = write_file(&dir, "complete.jpg", &bytes);
-        assert!(is_image_file_complete(&p).unwrap());
+        assert!(!is_image_file_complete(&p).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
