@@ -393,7 +393,7 @@ fn run_watcher(
 ///
 /// Returns `Err` only for real I/O errors; `Ok(false)` covers every "not
 /// yet complete" or "wrong format" case.
-fn is_image_file_complete(p: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_image_file_complete(p: &Path) -> std::io::Result<bool> {
     let mut f = std::fs::File::open(p)?;
     let len = f.metadata()?.len();
 
