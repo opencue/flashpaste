@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use tracing::{debug, info, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _, SelectionEventMask};
@@ -98,15 +98,21 @@ fn run(state: &Arc<SharedState>, handle: &tokio::runtime::Handle) -> Result<()> 
     conn.flush()?;
     debug!(window, "primary watcher connection up");
 
+    let mut pending: Option<u32> = None;
     loop {
-        let ev = conn.wait_for_event()?;
-        let Event::XfixesSelectionNotify(first) = ev else {
-            continue;
+        let mut owner = match pending.take() {
+            Some(o) => o,
+            None => {
+                let ev = conn.wait_for_event()?;
+                let Event::XfixesSelectionNotify(first) = ev else {
+                    continue;
+                };
+                if first.selection != primary {
+                    continue;
+                }
+                first.owner
+            }
         };
-        if first.selection != primary {
-            continue;
-        }
-        let mut owner = first.owner;
         // Debounce: let a drag-select settle, then take the latest owner.
         std::thread::sleep(DEBOUNCE);
         while let Some(ev) = conn.poll_for_event()? {
@@ -119,7 +125,8 @@ fn run(state: &Arc<SharedState>, handle: &tokio::runtime::Handle) -> Result<()> 
         if owner == window || owner == x11rb::NONE {
             continue;
         }
-        let Some(bytes) = read_primary(&conn, window, utf8, incr, prop, primary)? else {
+        let Some(bytes) = read_primary(&conn, window, utf8, incr, prop, primary, &mut pending)?
+        else {
             continue;
         };
         stage_if_new(state, handle, bytes);
@@ -135,6 +142,7 @@ fn read_primary(
     incr: u32,
     prop: u32,
     primary: u32,
+    pending: &mut Option<u32>,
 ) -> Result<Option<Vec<u8>>> {
     conn.delete_property(window, prop)?;
     conn.convert_selection(window, primary, utf8, prop, x11rb::CURRENT_TIME)?;
@@ -145,10 +153,17 @@ fn read_primary(
             Some(Event::SelectionNotify(n)) if n.requestor == window && n.selection == primary => {
                 break n.property;
             }
+            // A newer selection arrived while we waited: keep it for the
+            // outer loop instead of dropping it.
+            Some(Event::XfixesSelectionNotify(n)) if n.selection == primary => {
+                *pending = Some(n.owner);
+            }
             Some(_) => {}
             None => {
                 if Instant::now() >= deadline {
-                    return Err(anyhow!("timeout waiting for PRIMARY SelectionNotify"));
+                    // A slow owner is a skipped read, not a reconnect.
+                    debug!("timeout waiting for PRIMARY SelectionNotify; skipping");
+                    return Ok(None);
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
