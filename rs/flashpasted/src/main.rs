@@ -24,6 +24,7 @@ mod inotify_watch;
 mod ipc;
 mod kitty;
 mod paste;
+mod primary_watch;
 mod state;
 mod tmux;
 mod wayland;
@@ -144,6 +145,13 @@ async fn run(state: Arc<SharedState>, args: Args) -> Result<()> {
     //     in the background. Additive: never touches the X11/Wayland owners.
     if clip_watch::enabled() {
         clip_watch::spawn(state.clone());
+    }
+
+    // 4c) Opt-in copy-on-select: mirror the X11/XWayland PRIMARY selection
+    //     into the staged text so VTE terminals (Ctrl+C = SIGINT) can paste
+    //     a mouse selection. Needs the X11 side, hence the --no-x11 gate.
+    if primary_watch::enabled() && !args.no_x11 {
+        primary_watch::spawn(state.clone());
     }
 
     // 5) Wait for shutdown signal.
