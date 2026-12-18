@@ -199,7 +199,12 @@ fn stage_if_new(state: &Arc<SharedState>, handle: &tokio::runtime::Handle, bytes
     }
     let differs = match state.staged_snapshot_blocking() {
         Some(StagedSelection::Text(t)) => t.bytes.as_slice() != bytes.as_slice(),
-        _ => true,
+        // Never overwrite a staged image with an incidental drag-select.
+        // The user took a screenshot (or did a real Ctrl+C copy of an image);
+        // any stray PRIMARY owner change (cursor move, single click, focus
+        // switch) must not silently clobber it and force a double-paste.
+        Some(StagedSelection::Image(_)) => false,
+        None => true,
     };
     if !differs {
         return;

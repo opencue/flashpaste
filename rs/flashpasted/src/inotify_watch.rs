@@ -11,12 +11,13 @@
 //!   adds a tokio-stream dependency we don't need. Inotify events are sparse
 //!   (one per screenshot), so a dedicated blocking thread is the right shape.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use flashpaste_common::compress;
-use inotify::{Inotify, WatchMask};
+use inotify::{EventMask, Inotify, WatchMask};
 use tracing::{debug, error, info, warn};
 
 use crate::state::{SharedState, StagedImage};
@@ -92,17 +93,26 @@ fn run_watcher(
     handle: tokio::runtime::Handle,
 ) -> anyhow::Result<()> {
     let mut inotify = Inotify::init()?;
-    // IN_CLOSE_WRITE is the right event: GNOME Screenshot finishes writing
-    // the PNG, closes the fd, and we get a single event with the final
-    // filename. IN_CREATE would fire too early (before the bytes are flushed).
-    // IN_MOVED_TO covers tools that atomic-rename a tempfile into place.
-    inotify
-        .watches()
-        .add(&dir, WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO)?;
+    // IN_CLOSE_WRITE fires when GNOME Screenshot closes the fd. Modern GNOME
+    // keeps the fd open while displaying the "Screenshot captured" notification
+    // (5–8 s), so staging was delayed until the notification was dismissed.
+    // IN_MODIFY fires on each write; we check for the PNG IEND marker after
+    // each event and stage as soon as the file is complete — this gives
+    // near-instant staging (< 100 ms after PrtSc) even though the fd stays
+    // open. IN_MOVED_TO covers tools that atomic-rename a tempfile into place.
+    inotify.watches().add(
+        &dir,
+        WatchMask::CLOSE_WRITE | WatchMask::MOVED_TO | WatchMask::MODIFY,
+    )?;
     info!(
         path = %dir.display(),
         "inotify watcher started on screenshots dir"
     );
+
+    // Track the path we already staged early (via IN_MODIFY) so the later
+    // IN_CLOSE_WRITE for the same file is a no-op instead of re-reading +
+    // re-staging the same bytes.
+    let mut early_staged: Option<PathBuf> = None;
 
     // 64 KiB buffer is overkill for inotify but it's allocated once. Each
     // event is ~16 bytes + the filename.
@@ -133,6 +143,35 @@ fn run_watcher(
                 .is_some_and(|n| n.contains(".fpc."))
             {
                 debug!(path = %path.display(), "ignoring compressed-sibling event");
+                continue;
+            }
+
+            // IN_MODIFY early-complete check: read only the last 12 bytes to
+            // test for the PNG IEND marker (or JPEG EOI). If the image is
+            // complete we fall through to the normal staging path; if not, we
+            // skip this event and wait for the next one (MODIFY or
+            // CLOSE_WRITE). For CLOSE_WRITE / MOVED_TO events we always fall
+            // through, but skip the full read when early staging already did it.
+            let is_modify = event.mask.contains(EventMask::MODIFY);
+            if is_modify {
+                match is_image_file_complete(&path) {
+                    Ok(true) => {
+                        debug!(path = %path.display(), "IN_MODIFY: image complete, staging early");
+                    }
+                    Ok(false) => {
+                        debug!(path = %path.display(), "IN_MODIFY: image not yet complete, skipping");
+                        continue;
+                    }
+                    Err(e) => {
+                        debug!(path = %path.display(), error = %e, "IN_MODIFY: completeness check failed, skipping");
+                        continue;
+                    }
+                }
+            } else if early_staged.as_deref() == Some(path.as_path()) {
+                // CLOSE_WRITE / MOVED_TO after an early IN_MODIFY stage: skip
+                // the duplicate read; clear the early-staged sentinel.
+                debug!(path = %path.display(), "CLOSE_WRITE after early staging, skipping duplicate");
+                early_staged = None;
                 continue;
             }
 
@@ -173,12 +212,24 @@ fn run_watcher(
                     state_clone.set_staged_image(staged_raw).await;
                 });
             }
-            info!(
-                path = %path.display(),
-                bytes = raw_len,
-                mime = raw_mime,
-                "staged screenshot from inotify (raw, pre-compress)"
-            );
+            if is_modify {
+                // Record that this path was already staged via IN_MODIFY so
+                // the subsequent CLOSE_WRITE event can skip a redundant read.
+                early_staged = Some(path.clone());
+                info!(
+                    path = %path.display(),
+                    bytes = raw_len,
+                    mime = raw_mime,
+                    "staged screenshot from inotify (early via IN_MODIFY)"
+                );
+            } else {
+                info!(
+                    path = %path.display(),
+                    bytes = raw_len,
+                    mime = raw_mime,
+                    "staged screenshot from inotify (raw, pre-compress)"
+                );
+            }
 
             // Now spawn the compression on a separate blocking thread so
             // the inotify loop can immediately serve the next event. If
@@ -250,6 +301,38 @@ fn run_watcher(
             });
         }
     }
+}
+
+/// Check whether an image file on disk appears complete by peeking at its
+/// final bytes.
+///
+/// - PNG: ends with the 12-byte IEND chunk (`00 00 00 00 49 45 4E 44 AE 42 60 82`).
+/// - JPEG: ends with the 2-byte EOI marker (`FF D9`).
+///
+/// We read only the last 12 bytes, so the check is cheap even for large
+/// files. Returns `Ok(false)` when the file is too small or the terminal
+/// marker is absent (still being written), `Err` for I/O failures.
+fn is_image_file_complete(p: &Path) -> std::io::Result<bool> {
+    let mut f = std::fs::File::open(p)?;
+    let len = f.metadata()?.len();
+    if len < 12 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-12))?;
+    let mut tail = [0u8; 12];
+    f.read_exact(&mut tail)?;
+    // PNG IEND chunk (12 bytes): length=0 + "IEND" + CRC
+    const PNG_IEND: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    if tail == PNG_IEND {
+        return Ok(true);
+    }
+    // JPEG EOI (last 2 bytes): FF D9
+    if tail[10] == 0xFF && tail[11] == 0xD9 {
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn is_image_path(p: &Path) -> bool {
@@ -333,4 +416,62 @@ fn make_compressed_tmp_path(original: &Path, mime: &str) -> PathBuf {
         .unwrap_or_else(|| "image".to_string());
     owned.set_file_name(format!("{file_name}.fpc.{ext}"));
     owned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_image_file_complete;
+    use std::path::PathBuf;
+
+    fn write_tmp(bytes: &[u8], name: &str) -> PathBuf {
+        let dir = std::env::temp_dir();
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    // PNG IEND chunk: 00 00 00 00 49 45 4E 44 AE 42 60 82
+    const PNG_IEND: &[u8] = &[
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    // JPEG EOI: FF D9
+    const JPEG_EOI: &[u8] = &[0xFF, 0xD9];
+
+    #[test]
+    fn complete_png_detected() {
+        let mut bytes = vec![0xAB; 100];
+        bytes.extend_from_slice(PNG_IEND);
+        let p = write_tmp(&bytes, "fp_test_complete.png");
+        assert!(is_image_file_complete(&p).unwrap());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn incomplete_png_not_detected() {
+        // Only the PNG signature, no IEND yet
+        let bytes = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03,
+        ];
+        let p = write_tmp(&bytes, "fp_test_incomplete.png");
+        assert!(!is_image_file_complete(&p).unwrap());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn complete_jpeg_detected() {
+        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0]; // SOI + APP0
+        bytes.extend(std::iter::repeat(0xAB).take(100));
+        bytes.extend_from_slice(JPEG_EOI);
+        let p = write_tmp(&bytes, "fp_test_complete.jpg");
+        assert!(is_image_file_complete(&p).unwrap());
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn too_small_returns_false() {
+        let bytes = vec![0x01, 0x02, 0x03];
+        let p = write_tmp(&bytes, "fp_test_tiny.png");
+        assert!(!is_image_file_complete(&p).unwrap());
+        let _ = std::fs::remove_file(p);
+    }
 }
