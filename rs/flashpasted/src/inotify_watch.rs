@@ -109,10 +109,15 @@ fn run_watcher(
         "inotify watcher started on screenshots dir"
     );
 
-    // Track the path we already staged early (via IN_MODIFY) so the later
-    // IN_CLOSE_WRITE for the same file is a no-op instead of re-reading +
-    // re-staging the same bytes.
-    let mut early_staged: Option<PathBuf> = None;
+    // Track a file staged early (via IN_MODIFY) so we can skip a redundant
+    // CLOSE_WRITE read when the file hasn't changed, and avoid re-staging on
+    // every subsequent IN_MODIFY event for the same content.
+    struct EarlyStagedInfo {
+        path: PathBuf,
+        size: u64,
+        mtime: SystemTime,
+    }
+    let mut early_staged: Option<EarlyStagedInfo> = None;
 
     // 64 KiB buffer is overkill for inotify but it's allocated once. Each
     // event is ~16 bytes + the filename.
@@ -146,14 +151,41 @@ fn run_watcher(
                 continue;
             }
 
-            // IN_MODIFY early-complete check: read only the last 12 bytes to
-            // test for the PNG IEND marker (or JPEG EOI). If the image is
-            // complete we fall through to the normal staging path; if not, we
-            // skip this event and wait for the next one (MODIFY or
-            // CLOSE_WRITE). For CLOSE_WRITE / MOVED_TO events we always fall
-            // through, but skip the full read when early staging already did it.
+            // IN_MODIFY early-complete path: read the magic bytes to determine
+            // the format, then peek at the terminal marker (PNG IEND / JPEG
+            // EOI). We only apply the PNG check to files whose first 4 bytes
+            // are the PNG signature, and the JPEG check to files whose first
+            // 2 bytes are the JPEG SOI — this prevents a partially written PNG
+            // that happens to end in FF D9 from being treated as complete.
+            //
+            // We also skip re-staging when the file hasn't changed since the
+            // last early stage (same size + mtime) to avoid a full read on
+            // every IN_MODIFY event.
+            //
+            // For IN_CLOSE_WRITE / IN_MOVED_TO we fall through, but skip when
+            // an early stage already captured the same content (same size +
+            // mtime). If the file changed since the early stage we re-read and
+            // re-stage — this handles the case of a file being replaced in
+            // place between early staging and CLOSE_WRITE.
             let is_modify = event.mask.contains(EventMask::MODIFY);
             if is_modify {
+                // Check if we already staged this file with the same content.
+                let cur_meta = match std::fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        debug!(path = %path.display(), error = %e, "IN_MODIFY: metadata check failed, skipping");
+                        continue;
+                    }
+                };
+                let cur_size = cur_meta.len();
+                let cur_mtime = cur_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if let Some(ref es) = early_staged {
+                    if es.path == path && es.size == cur_size && es.mtime == cur_mtime {
+                        debug!(path = %path.display(), "IN_MODIFY: same size/mtime as early stage, skipping");
+                        continue;
+                    }
+                }
+                // Check completeness using the file's own magic bytes.
                 match is_image_file_complete(&path) {
                     Ok(true) => {
                         debug!(path = %path.display(), "IN_MODIFY: image complete, staging early");
@@ -167,12 +199,22 @@ fn run_watcher(
                         continue;
                     }
                 }
-            } else if early_staged.as_deref() == Some(path.as_path()) {
-                // CLOSE_WRITE / MOVED_TO after an early IN_MODIFY stage: skip
-                // the duplicate read; clear the early-staged sentinel.
-                debug!(path = %path.display(), "CLOSE_WRITE after early staging, skipping duplicate");
-                early_staged = None;
-                continue;
+            } else if let Some(ref es) = early_staged {
+                if es.path == path {
+                    // CLOSE_WRITE / MOVED_TO after an early IN_MODIFY stage.
+                    // Skip if the file is unchanged (same size + mtime);
+                    // otherwise the file was replaced, so fall through to re-stage.
+                    let same = std::fs::metadata(&path)
+                        .ok()
+                        .is_some_and(|m| m.len() == es.size && m.modified().ok() == Some(es.mtime));
+                    if same {
+                        debug!(path = %path.display(), "CLOSE_WRITE after early staging (unchanged), skipping");
+                        early_staged = None;
+                        continue;
+                    }
+                    debug!(path = %path.display(), "CLOSE_WRITE after early staging (file changed), re-staging");
+                    early_staged = None;
+                }
             }
 
             // ── Fast path: stage RAW bytes immediately, compress later.
@@ -213,9 +255,17 @@ fn run_watcher(
                 });
             }
             if is_modify {
-                // Record that this path was already staged via IN_MODIFY so
-                // the subsequent CLOSE_WRITE event can skip a redundant read.
-                early_staged = Some(path.clone());
+                // Record the path + content fingerprint so subsequent
+                // MODIFY / CLOSE_WRITE events for the same content are no-ops.
+                let mtime = std::fs::metadata(&path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                early_staged = Some(EarlyStagedInfo {
+                    path: path.clone(),
+                    size: raw_len as u64,
+                    mtime,
+                });
                 info!(
                     path = %path.display(),
                     bytes = raw_len,
@@ -303,36 +353,58 @@ fn run_watcher(
     }
 }
 
-/// Check whether an image file on disk appears complete by peeking at its
-/// final bytes.
+/// Check whether an image file on disk appears complete by first reading its
+/// magic bytes to identify the format, then checking the format-specific
+/// terminal marker.
 ///
-/// - PNG: ends with the 12-byte IEND chunk (`00 00 00 00 49 45 4E 44 AE 42 60 82`).
-/// - JPEG: ends with the 2-byte EOI marker (`FF D9`).
+/// - **PNG** (`\x89PNG` magic): requires the 12-byte IEND chunk as the final
+///   bytes (`00 00 00 00 49 45 4E 44 AE 42 60 82`). The JPEG EOI (`FF D9`)
+///   is never used for PNG files, preventing a partially written PNG that
+///   happens to end in `FF D9` from being mistaken for complete.
+/// - **JPEG** (`\xFF\xD8` SOI): requires the 2-byte EOI marker (`FF D9`) at
+///   the end.
+/// - Anything else (magic not recognised, or file too short): `Ok(false)` —
+///   fall back to waiting for `IN_CLOSE_WRITE`.
 ///
-/// We read only the last 12 bytes, so the check is cheap even for large
-/// files. Returns `Ok(false)` when the file is too small or the terminal
-/// marker is absent (still being written), `Err` for I/O failures.
+/// We read the first 4 bytes (magic) and the last 12 bytes (tail) only;
+/// for large files the two reads never overlap. Returns `Err` only for real
+/// I/O errors; `Ok(false)` covers all "not yet complete" cases.
 fn is_image_file_complete(p: &Path) -> std::io::Result<bool> {
     let mut f = std::fs::File::open(p)?;
     let len = f.metadata()?.len();
-    if len < 12 {
+
+    // Need at least 4 bytes to read the magic signature.
+    if len < 4 {
         return Ok(false);
     }
-    f.seek(SeekFrom::End(-12))?;
-    let mut tail = [0u8; 12];
-    f.read_exact(&mut tail)?;
-    // PNG IEND chunk (12 bytes): length=0 + "IEND" + CRC
-    const PNG_IEND: [u8; 12] = [
-        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-    if tail == PNG_IEND {
-        return Ok(true);
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic)?;
+
+    if magic == [0x89, b'P', b'N', b'G'] {
+        // PNG: the last 12 bytes must be the IEND chunk exactly.
+        if len < 12 {
+            return Ok(false);
+        }
+        f.seek(SeekFrom::End(-12))?;
+        let mut tail = [0u8; 12];
+        f.read_exact(&mut tail)?;
+        const PNG_IEND: [u8; 12] = [
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        Ok(tail == PNG_IEND)
+    } else if magic[0] == 0xFF && magic[1] == 0xD8 {
+        // JPEG: last 2 bytes must be EOI (FF D9).
+        if len < 4 {
+            return Ok(false);
+        }
+        f.seek(SeekFrom::End(-2))?;
+        let mut eoi = [0u8; 2];
+        f.read_exact(&mut eoi)?;
+        Ok(eoi == [0xFF, 0xD9])
+    } else {
+        // Unrecognised format or magic not yet written — wait for CLOSE_WRITE.
+        Ok(false)
     }
-    // JPEG EOI (last 2 bytes): FF D9
-    if tail[10] == 0xFF && tail[11] == 0xD9 {
-        return Ok(true);
-    }
-    Ok(false)
 }
 
 fn is_image_path(p: &Path) -> bool {
@@ -421,57 +493,90 @@ fn make_compressed_tmp_path(original: &Path, mime: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::is_image_file_complete;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::time::SystemTime;
 
-    fn write_tmp(bytes: &[u8], name: &str) -> PathBuf {
-        let dir = std::env::temp_dir();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
+    /// Return a unique temporary directory for this test invocation.
+    /// Uses pid + nanoseconds-since-epoch so parallel test runs don't collide.
+    fn unique_tmp_dir() -> PathBuf {
+        let ns = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("fp_inotify_test_{}_{}", std::process::id(), ns));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
     }
 
     // PNG IEND chunk: 00 00 00 00 49 45 4E 44 AE 42 60 82
+    const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     const PNG_IEND: &[u8] = &[
         0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
+    // JPEG SOI + APP0 marker prefix
+    const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0];
     // JPEG EOI: FF D9
     const JPEG_EOI: &[u8] = &[0xFF, 0xD9];
 
     #[test]
     fn complete_png_detected() {
-        let mut bytes = vec![0xAB; 100];
+        let dir = unique_tmp_dir();
+        let mut bytes = PNG_MAGIC.to_vec();
+        bytes.extend_from_slice(&[0xAB; 100]);
         bytes.extend_from_slice(PNG_IEND);
-        let p = write_tmp(&bytes, "fp_test_complete.png");
+        let p = write_file(&dir, "complete.png", &bytes);
         assert!(is_image_file_complete(&p).unwrap());
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn incomplete_png_not_detected() {
-        // Only the PNG signature, no IEND yet
-        let bytes = vec![
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03,
-        ];
-        let p = write_tmp(&bytes, "fp_test_incomplete.png");
+    fn incomplete_png_no_iend() {
+        let dir = unique_tmp_dir();
+        // PNG magic present but IEND not yet written
+        let mut bytes = PNG_MAGIC.to_vec();
+        bytes.extend_from_slice(&[0x00; 100]);
+        let p = write_file(&dir, "incomplete.png", &bytes);
         assert!(!is_image_file_complete(&p).unwrap());
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A partially written PNG whose current tail ends in FF D9 (JPEG EOI)
+    /// must NOT be treated as complete — the magic is PNG, so only IEND counts.
+    #[test]
+    fn png_with_jpeg_eoi_tail_is_not_complete() {
+        let dir = unique_tmp_dir();
+        let mut bytes = PNG_MAGIC.to_vec();
+        // Pad so the last 2 bytes look like JPEG EOI — must still be incomplete.
+        bytes.extend_from_slice(&[0xAB; 100]);
+        bytes.extend_from_slice(JPEG_EOI); // last 2 bytes = FF D9, but NOT IEND
+        let p = write_file(&dir, "png_eoi_tail.png", &bytes);
+        assert!(!is_image_file_complete(&p).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn complete_jpeg_detected() {
-        let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0]; // SOI + APP0
-        bytes.extend(std::iter::repeat(0xAB).take(100));
+        let dir = unique_tmp_dir();
+        let mut bytes = JPEG_MAGIC.to_vec();
+        bytes.extend_from_slice(&[0xAB; 100]);
         bytes.extend_from_slice(JPEG_EOI);
-        let p = write_tmp(&bytes, "fp_test_complete.jpg");
+        let p = write_file(&dir, "complete.jpg", &bytes);
         assert!(is_image_file_complete(&p).unwrap());
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn too_small_returns_false() {
-        let bytes = vec![0x01, 0x02, 0x03];
-        let p = write_tmp(&bytes, "fp_test_tiny.png");
+        let dir = unique_tmp_dir();
+        let p = write_file(&dir, "tiny.png", &[0x01, 0x02, 0x03]);
         assert!(!is_image_file_complete(&p).unwrap());
-        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

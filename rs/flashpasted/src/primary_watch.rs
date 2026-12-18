@@ -28,6 +28,13 @@ const CONVERT_TIMEOUT: Duration = Duration::from_millis(1000);
 const BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BYTES: usize = 1024 * 1024;
 
+/// How long (in seconds) a staged image is protected from being overwritten by
+/// a PRIMARY-selection text event. The window covers the common workflow:
+/// PrtSc → switch to terminal → Ctrl+V. After it expires, a deliberate
+/// drag-select stages normally, so the user is not permanently locked out of
+/// pasting text after taking a screenshot.
+const IMAGE_PROTECTION_SECS: u64 = 15;
+
 fn truthy(v: &str) -> bool {
     matches!(
         v.trim().to_ascii_lowercase().as_str(),
@@ -193,20 +200,36 @@ fn read_primary(
     Ok(Some(r.value))
 }
 
-fn stage_if_new(state: &Arc<SharedState>, handle: &tokio::runtime::Handle, bytes: Vec<u8>) {
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return;
+/// Pure helper: return `true` when `new_bytes` should displace `current`.
+///
+/// Factored out of `stage_if_new` so unit tests can pass a synthetic
+/// `StagedImage` with a manually set `captured_at` to exercise both sides of
+/// the protection window without needing a real `SharedState` or tokio runtime.
+fn should_stage_primary_text(current: &Option<StagedSelection>, new_bytes: &[u8]) -> bool {
+    if new_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+        return false;
     }
-    let differs = match state.staged_snapshot_blocking() {
-        Some(StagedSelection::Text(t)) => t.bytes.as_slice() != bytes.as_slice(),
-        // Never overwrite a staged image with an incidental drag-select.
-        // The user took a screenshot (or did a real Ctrl+C copy of an image);
-        // any stray PRIMARY owner change (cursor move, single click, focus
-        // switch) must not silently clobber it and force a double-paste.
-        Some(StagedSelection::Image(_)) => false,
+    match current {
+        Some(StagedSelection::Text(t)) => t.bytes.as_slice() != new_bytes,
+        Some(StagedSelection::Image(img)) => {
+            // Protect the staged image for IMAGE_PROTECTION_SECS after it was
+            // captured. This covers the PrtSc → switch-to-terminal → Ctrl+V
+            // workflow: any stray PRIMARY owner change right after a screenshot
+            // (single click, focus switch, notification interaction) must not
+            // clobber it. After the window a deliberate drag-select stages
+            // normally, restoring the expected clipboard-replace UX.
+            match img.captured_at.elapsed() {
+                Ok(age) => age.as_secs() >= IMAGE_PROTECTION_SECS,
+                Err(_) => false, // clock skewed forward; stay protected
+            }
+        }
         None => true,
-    };
-    if !differs {
+    }
+}
+
+fn stage_if_new(state: &Arc<SharedState>, handle: &tokio::runtime::Handle, bytes: Vec<u8>) {
+    let snapshot = state.staged_snapshot_blocking();
+    if !should_stage_primary_text(&snapshot, &bytes) {
         return;
     }
     debug!(
@@ -221,7 +244,34 @@ fn stage_if_new(state: &Arc<SharedState>, handle: &tokio::runtime::Handle, bytes
 
 #[cfg(test)]
 mod tests {
-    use super::truthy;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use super::{should_stage_primary_text, truthy, IMAGE_PROTECTION_SECS};
+    use crate::state::{StagedImage, StagedSelection, StagedText};
+
+    fn fresh_image() -> Option<StagedSelection> {
+        Some(StagedSelection::Image(StagedImage {
+            bytes: Arc::new(vec![]),
+            mime: "image/png",
+            path: PathBuf::from("/tmp/test.png"),
+            captured_at: SystemTime::now(),
+        }))
+    }
+
+    fn stale_image() -> Option<StagedSelection> {
+        // Set captured_at before the protection window so .elapsed() > IMAGE_PROTECTION_SECS
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(IMAGE_PROTECTION_SECS + 5))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        Some(StagedSelection::Image(StagedImage {
+            bytes: Arc::new(vec![]),
+            mime: "image/png",
+            path: PathBuf::from("/tmp/test.png"),
+            captured_at: old,
+        }))
+    }
 
     #[test]
     fn env_parsing() {
@@ -231,5 +281,46 @@ mod tests {
         for v in ["", "0", "false", "off", "2"] {
             assert!(!truthy(v), "{v}");
         }
+    }
+
+    #[test]
+    fn whitespace_only_never_stages() {
+        assert!(!should_stage_primary_text(&None, b"   \t\n"));
+        assert!(!should_stage_primary_text(&fresh_image(), b"  "));
+    }
+
+    #[test]
+    fn fresh_image_blocks_text_staging() {
+        // Within the protection window a drag-select must NOT overwrite the image.
+        assert!(!should_stage_primary_text(&fresh_image(), b"some text"));
+    }
+
+    #[test]
+    fn stale_image_allows_text_staging() {
+        // After the protection window a deliberate selection stages normally.
+        assert!(should_stage_primary_text(&stale_image(), b"some text"));
+    }
+
+    #[test]
+    fn no_prior_selection_always_stages() {
+        assert!(should_stage_primary_text(&None, b"hello"));
+    }
+
+    #[test]
+    fn same_text_does_not_re_stage() {
+        let current = Some(StagedSelection::Text(StagedText {
+            bytes: Arc::new(b"hello".to_vec()),
+            captured_at: SystemTime::now(),
+        }));
+        assert!(!should_stage_primary_text(&current, b"hello"));
+    }
+
+    #[test]
+    fn different_text_stages() {
+        let current = Some(StagedSelection::Text(StagedText {
+            bytes: Arc::new(b"hello".to_vec()),
+            captured_at: SystemTime::now(),
+        }));
+        assert!(should_stage_primary_text(&current, b"world"));
     }
 }
