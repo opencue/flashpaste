@@ -41,9 +41,25 @@ bind -n TripleClick1Pane select-pane \; copy-mode -M \; send-keys -X select-line
 # `\e[?1007l` turns off VTE's alternate-scroll, otherwise the wheel would send
 # Up/Down arrows into the app (Claude Code prompt history) once tmux stops
 # handling it. Scrollback in VTE: prefix + [ then PgUp/PgDn.
-set-hook -g client-attached[90]        'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
-set-hook -g client-session-changed[90] 'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
-set-hook -g client-focus-in[90]        'if -F "#{m:VTE*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+#
+# Detection note: tmux's #{client_termtype} is the TERM the terminal reports.
+# gnome-terminal emits "VTE-256color(...)" while kitty emits "kitty(...)".
+# #{m/i:vte*,...} is tmux's built-in case-insensitive glob — it matches
+# "VTE-256color", "vte-256color" and any other capitalisation variant.
+#
+# client-attached / client-session-changed: bidirectional — VTE disables
+#   tmux mouse so the terminal owns clicks; kitty/non-VTE (else) restores
+#   mouse when switching back from a session that had it turned off.
+#   Note: if a kitty client and a VTE client share the same session, the
+#   kitty client's mouse is re-enabled on attach/session-switch — this is
+#   the correct behaviour; the VTE client will disable it again on its
+#   own attach/switch event.
+# client-focus-in: VTE-only — do NOT run set-u on every focus-in for kitty;
+#   that briefly toggles tmux's mouse-tracking state and can eat the first
+#   click after the window regains focus (the double-click regression).
+set-hook -g client-attached[90]        'if -F "#{m/i:vte*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+set-hook -g client-session-changed[90] 'if -F "#{m/i:vte*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" } { set -u -t "#{session_name}" mouse }'
+set-hook -g client-focus-in[90]        'if -F "#{m/i:vte*,#{client_termtype}}" { set -t "#{session_name}" mouse off ; run-shell -b "printf \"\\033[?1000l\\033[?1002l\\033[?1003l\\033[?1006l\\033[?1007l\" > #{client_tty}" }'
 # <<< flashpaste-vte-mouse <<<
 
 # Kitty can report Ctrl+V repeat/release as separate CSI-u sequences.
