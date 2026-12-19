@@ -359,7 +359,8 @@ fn screenshot_needs_settle(
     let young = now
         .duration_since(mtime)
         .map(|age| age.as_millis() <= SCREENSHOT_SETTLE_AGE_MS)
-        .unwrap_or(true);
+        // A future mtime (clock skew, restored file) is not "being written now".
+        .unwrap_or(false);
     if !is_png || !young {
         return false;
     }
@@ -370,20 +371,45 @@ fn screenshot_needs_settle(
     }
 }
 
+/// A screenshot we already waited the full time for and gave up on: later
+/// pastes must not wait for it again.
+static GAVE_UP_ON: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
 /// Wait (at most SCREENSHOT_SETTLE_MAX_MS) for a screenshot that is still
-/// being written, stage it, and return its bytes. None when there is nothing
-/// to wait for — the caller then reads the clipboard as usual.
+/// being written at the moment of the paste, stage it, and return its bytes.
+/// None when no screenshot is in flight — a finished file is left to the
+/// normal clipboard read, so anything copied after it (text or an image from
+/// another app) still wins.
 async fn settle_fresh_screenshot(state: &Arc<SharedState>) -> Option<Arc<Vec<u8>>> {
     let dir = state.config.screenshots_dir.clone()?;
     let deadline = Instant::now() + Duration::from_millis(SCREENSHOT_SETTLE_MAX_MS);
     let started = Instant::now();
+    let mut first = true;
     loop {
         let (path, mtime) = newest_image_in(&dir)?;
         let staged = state.staged_snapshot().await;
+        // inotify staged it while we waited: serve those bytes, the compositor
+        // clipboard may not have switched to the new owner yet.
+        if let (false, Some(StagedSelection::Image(img))) = (first, &staged) {
+            if img.path == path && img.mime == "image/png" {
+                return Some(img.bytes.clone());
+            }
+        }
         if !screenshot_needs_settle(&path, mtime, std::time::SystemTime::now(), staged.as_ref()) {
             return None;
         }
-        if crate::inotify_watch::is_image_file_complete(&path).unwrap_or(false) {
+        let complete = crate::inotify_watch::is_image_file_complete(&path).unwrap_or(false);
+        if first {
+            first = false;
+            let gave_up = GAVE_UP_ON
+                .lock()
+                .map(|g| g.as_deref() == Some(path.as_path()))
+                .unwrap_or(false);
+            if complete || gave_up {
+                return None;
+            }
+        }
+        if complete {
             let bytes = Arc::new(tokio::fs::read(&path).await.ok()?);
             // inotify may have staged it while we waited; staging the same
             // file again is harmless.
@@ -404,6 +430,9 @@ async fn settle_fresh_screenshot(state: &Arc<SharedState>) -> Option<Arc<Vec<u8>
         }
         if Instant::now() >= deadline {
             warn!(path = %path.display(), "read_clipboard: screenshot still incomplete after wait");
+            if let Ok(mut g) = GAVE_UP_ON.lock() {
+                *g = Some(path);
+            }
             return None;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1266,6 +1295,18 @@ mod tests {
             assert!(!screenshot_needs_settle(
                 Path::new("/s/c.jpg"),
                 now,
+                now,
+                None
+            ));
+        }
+
+        #[test]
+        fn a_future_mtime_is_not_a_screenshot_in_flight() {
+            let now = SystemTime::now();
+            let future = now + Duration::from_secs(60);
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/d.png"),
+                future,
                 now,
                 None
             ));
