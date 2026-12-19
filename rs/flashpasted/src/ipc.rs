@@ -184,7 +184,7 @@ async fn handle_conn(state: Arc<SharedState>, mut stream: UnixStream) -> Result<
         Request::Stage { image_path } => handle_stage(&state, &image_path).await,
         Request::StageText { bytes_b64, .. } => handle_stage_text(&state, &bytes_b64).await,
         Request::ReadClipboard { session_bus } => {
-            return read_clipboard(&mut stream, &session_bus).await
+            return read_clipboard(&state, &mut stream, &session_bus).await
         }
         Request::Ping => {
             json!({ "ok": true, "pong": true, "gnome_clipboard": cfg!(target_os = "linux") })
@@ -194,7 +194,11 @@ async fn handle_conn(state: Arc<SharedState>, mut stream: UnixStream) -> Result<
     Ok(())
 }
 
-async fn read_clipboard(stream: &mut UnixStream, session_bus: &str) -> Result<()> {
+async fn read_clipboard(
+    state: &Arc<SharedState>,
+    stream: &mut UnixStream,
+    session_bus: &str,
+) -> Result<()> {
     // A clipboard read is more sensitive than staging or dispatch. Also
     // don't serve another D-Bus session's clipboard via a shared socket.
     if stream.peer_cred()?.uid() != nix::unistd::Uid::current().as_raw()
@@ -202,6 +206,23 @@ async fn read_clipboard(stream: &mut UnixStream, session_bus: &str) -> Result<()
         || std::env::var("DBUS_SESSION_BUS_ADDRESS").as_deref() != Ok(session_bus)
     {
         return write_response(stream, &json!({ "unavailable": true })).await;
+    }
+
+    // A paste right after PrtScr can arrive while GNOME is still writing
+    // the PNG: the clipboard then still holds the previous image. Wait for
+    // that screenshot and hand it over directly.
+    if let Some(png) = settle_fresh_screenshot(state).await {
+        return tokio::time::timeout(Duration::from_secs(1), async {
+            write_response(stream, &json!({ "kind": "png", "bytes": png.len() as u64 })).await?;
+            stream
+                .write_all(&png)
+                .await
+                .context("write screenshot payload")?;
+            stream.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("screenshot response write timed out")?;
     }
 
     #[cfg(target_os = "linux")]
@@ -313,6 +334,117 @@ async fn handle_paste(state: &Arc<SharedState>, pane: &str, started: Instant) ->
             );
             json!({ "ok": false, "reason": "no-content", "fallback": "bash" })
         }
+    }
+}
+
+/// How long a paste waits for a screenshot GNOME is still writing.
+const SCREENSHOT_SETTLE_MAX_MS: u64 = 1500;
+/// Only a screenshot file this young counts as "being written right now".
+const SCREENSHOT_SETTLE_AGE_MS: u128 = 3000;
+
+/// Does the newest screenshot file still have to be staged before a paste?
+/// Only a fresh PNG that is newer than whatever was staged last — so text
+/// copied after the screenshot still wins, and an already staged screenshot
+/// is not staged twice.
+fn screenshot_needs_settle(
+    path: &Path,
+    mtime: std::time::SystemTime,
+    now: std::time::SystemTime,
+    staged: Option<&StagedSelection>,
+) -> bool {
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let young = now
+        .duration_since(mtime)
+        .map(|age| age.as_millis() <= SCREENSHOT_SETTLE_AGE_MS)
+        // A future mtime (clock skew, restored file) is not "being written now".
+        .unwrap_or(false);
+    if !is_png || !young {
+        return false;
+    }
+    match staged {
+        Some(StagedSelection::Image(img)) => img.path != path && mtime > img.captured_at,
+        Some(StagedSelection::Text(txt)) => mtime > txt.captured_at,
+        None => true,
+    }
+}
+
+/// A finished screenshot this young may not have been staged by inotify yet,
+/// so it is served directly. Too short for a person to copy anything else.
+const SCREENSHOT_JUST_WRITTEN_MS: u128 = 250;
+
+fn just_written(mtime: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(mtime)
+        .is_ok_and(|age| age.as_millis() <= SCREENSHOT_JUST_WRITTEN_MS)
+}
+
+/// A screenshot we already waited the full time for and gave up on: later
+/// pastes must not wait for it again.
+static GAVE_UP_ON: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Wait (at most SCREENSHOT_SETTLE_MAX_MS) for a screenshot that is still
+/// being written at the moment of the paste, stage it, and return its bytes.
+/// None when no screenshot is in flight — an older finished file is left to the
+/// normal clipboard read, so anything copied after it (text or an image from
+/// another app) still wins.
+async fn settle_fresh_screenshot(state: &Arc<SharedState>) -> Option<Arc<Vec<u8>>> {
+    let dir = state.config.screenshots_dir.clone()?;
+    let deadline = Instant::now() + Duration::from_millis(SCREENSHOT_SETTLE_MAX_MS);
+    let started = Instant::now();
+    let mut first = true;
+    loop {
+        let (path, mtime) = newest_image_in(&dir)?;
+        let staged = state.staged_snapshot().await;
+        // inotify staged it while we waited: serve those bytes, the compositor
+        // clipboard may not have switched to the new owner yet.
+        if let (false, Some(StagedSelection::Image(img))) = (first, &staged) {
+            if img.path == path && img.mime == "image/png" {
+                return Some(img.bytes.clone());
+            }
+        }
+        if !screenshot_needs_settle(&path, mtime, std::time::SystemTime::now(), staged.as_ref()) {
+            return None;
+        }
+        let complete = crate::inotify_watch::is_image_file_complete(&path).unwrap_or(false);
+        if first {
+            first = false;
+            let gave_up = GAVE_UP_ON
+                .lock()
+                .map(|g| g.as_deref() == Some(path.as_path()))
+                .unwrap_or(false);
+            if gave_up || (complete && !just_written(mtime, std::time::SystemTime::now())) {
+                return None;
+            }
+        }
+        if complete {
+            let bytes = Arc::new(tokio::fs::read(&path).await.ok()?);
+            // inotify may have staged it while we waited; staging the same
+            // file again is harmless.
+            state
+                .set_staged_image(StagedImage {
+                    bytes: bytes.clone(),
+                    mime: mime_for_path(&path),
+                    path: path.clone(),
+                    captured_at: std::time::SystemTime::now(),
+                })
+                .await;
+            info!(
+                path = %path.display(),
+                waited_ms = started.elapsed().as_millis() as u64,
+                "read_clipboard: waited for a screenshot still being written"
+            );
+            return Some(bytes);
+        }
+        if Instant::now() >= deadline {
+            warn!(path = %path.display(), "read_clipboard: screenshot still incomplete after wait");
+            if let Ok(mut g) = GAVE_UP_ON.lock() {
+                *g = Some(path);
+            }
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -1120,6 +1252,98 @@ fn decode_base64(input: &str) -> anyhow::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    mod screenshot_settle {
+        use super::super::*;
+        use std::path::PathBuf;
+        use std::time::{Duration, SystemTime};
+
+        fn img(path: &str, at: SystemTime) -> StagedSelection {
+            StagedSelection::Image(StagedImage {
+                bytes: Arc::new(vec![1]),
+                mime: "image/png",
+                path: PathBuf::from(path),
+                captured_at: at,
+            })
+        }
+
+        #[test]
+        fn waits_for_a_new_png_newer_than_the_staged_image() {
+            let now = SystemTime::now();
+            let old = img("/s/a.png", now - Duration::from_secs(30));
+            assert!(screenshot_needs_settle(
+                Path::new("/s/b.png"),
+                now - Duration::from_millis(200),
+                now,
+                Some(&old)
+            ));
+            assert!(screenshot_needs_settle(
+                Path::new("/s/b.png"),
+                now,
+                now,
+                None
+            ));
+        }
+
+        #[test]
+        fn skips_an_already_staged_old_or_non_png_file() {
+            let now = SystemTime::now();
+            let staged = img("/s/b.png", now - Duration::from_millis(500));
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/b.png"),
+                now - Duration::from_millis(100),
+                now,
+                Some(&staged)
+            ));
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/c.png"),
+                now - Duration::from_secs(10),
+                now,
+                None
+            ));
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/c.jpg"),
+                now,
+                now,
+                None
+            ));
+        }
+
+        #[test]
+        fn a_future_mtime_is_not_a_screenshot_in_flight() {
+            let now = SystemTime::now();
+            let future = now + Duration::from_secs(60);
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/d.png"),
+                future,
+                now,
+                None
+            ));
+        }
+
+        #[test]
+        fn only_a_file_finished_moments_ago_is_served_directly() {
+            let now = SystemTime::now();
+            assert!(just_written(now - Duration::from_millis(100), now));
+            assert!(!just_written(now - Duration::from_millis(900), now));
+            assert!(!just_written(now + Duration::from_secs(5), now));
+        }
+
+        #[test]
+        fn text_copied_after_the_screenshot_wins() {
+            let now = SystemTime::now();
+            let text = StagedSelection::Text(StagedText {
+                bytes: Arc::new(b"hi".to_vec()),
+                captured_at: now,
+            });
+            assert!(!screenshot_needs_settle(
+                Path::new("/s/b.png"),
+                now - Duration::from_millis(300),
+                now,
+                Some(&text)
+            ));
+        }
+    }
     use super::*;
 
     #[test]
