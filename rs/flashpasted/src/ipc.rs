@@ -371,13 +371,22 @@ fn screenshot_needs_settle(
     }
 }
 
+/// A finished screenshot this young may not have been staged by inotify yet,
+/// so it is served directly. Too short for a person to copy anything else.
+const SCREENSHOT_JUST_WRITTEN_MS: u128 = 250;
+
+fn just_written(mtime: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(mtime)
+        .is_ok_and(|age| age.as_millis() <= SCREENSHOT_JUST_WRITTEN_MS)
+}
+
 /// A screenshot we already waited the full time for and gave up on: later
 /// pastes must not wait for it again.
 static GAVE_UP_ON: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Wait (at most SCREENSHOT_SETTLE_MAX_MS) for a screenshot that is still
 /// being written at the moment of the paste, stage it, and return its bytes.
-/// None when no screenshot is in flight — a finished file is left to the
+/// None when no screenshot is in flight — an older finished file is left to the
 /// normal clipboard read, so anything copied after it (text or an image from
 /// another app) still wins.
 async fn settle_fresh_screenshot(state: &Arc<SharedState>) -> Option<Arc<Vec<u8>>> {
@@ -405,7 +414,7 @@ async fn settle_fresh_screenshot(state: &Arc<SharedState>) -> Option<Arc<Vec<u8>
                 .lock()
                 .map(|g| g.as_deref() == Some(path.as_path()))
                 .unwrap_or(false);
-            if complete || gave_up {
+            if gave_up || (complete && !just_written(mtime, std::time::SystemTime::now())) {
                 return None;
             }
         }
@@ -1310,6 +1319,14 @@ mod tests {
                 now,
                 None
             ));
+        }
+
+        #[test]
+        fn only_a_file_finished_moments_ago_is_served_directly() {
+            let now = SystemTime::now();
+            assert!(just_written(now - Duration::from_millis(100), now));
+            assert!(!just_written(now - Duration::from_millis(900), now));
+            assert!(!just_written(now + Duration::from_secs(5), now));
         }
 
         #[test]
