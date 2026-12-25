@@ -206,7 +206,7 @@ fn read_primary(
 /// `StagedImage` with a manually set `captured_at` to exercise both sides of
 /// the protection window without needing a real `SharedState` or tokio runtime.
 fn should_stage_primary_text(current: &Option<StagedSelection>, new_bytes: &[u8]) -> bool {
-    if new_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+    if !crate::ipc::has_visible_text(new_bytes) {
         return false;
     }
     match current {
@@ -292,6 +292,16 @@ mod tests {
     fn whitespace_only_never_stages() {
         assert!(!should_stage_primary_text(&None, b"   \t\n"));
         assert!(!should_stage_primary_text(&fresh_image(), b"  "));
+    }
+
+    #[test]
+    fn invisible_selection_never_replaces_an_image() {
+        // An empty Messenger input selects as a zero-width character. It took
+        // the place of a screenshot older than the protection window, so the
+        // paste sent an empty message.
+        for t in ["\u{200B}", "\u{FEFF}", "\u{A0}\n"] {
+            assert!(!should_stage_primary_text(&stale_image(), t.as_bytes()));
+        }
     }
 
     #[test]
