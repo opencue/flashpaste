@@ -997,6 +997,28 @@ pub(crate) fn looks_like_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()
 }
 
+/// Whether a text has at least one character a person can see.
+///
+/// A mouse selection can hold nothing but spaces, line breaks or zero-width
+/// characters (chat boxes such as Messenger keep them in an empty input). Text
+/// like that must not replace a screenshot: the next paste in a chat sends an
+/// empty message instead of the image. Bytes that are not UTF-8 count as
+/// visible, because tmux can pipe other encodings.
+pub(crate) fn has_visible_text(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    text.chars().any(|c| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c,
+                '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}' | '\u{FFA0}' | '\u{FFFC}')
+    })
+}
+
 /// Read raw image bytes off the live clipboard if (and only if) image MIME
 /// is advertised and the returned bytes pass a magic-byte check. Wayland
 /// first, X11 fallback. Returns `(bytes, mime)` on success.
@@ -1372,6 +1394,26 @@ mod tests {
         assert!(!looks_like_text(b"text with a \x00 nul")); // NUL byte
         assert!(!looks_like_text(&[0xff, 0xfe, 0xfd])); // invalid UTF-8
         assert!(!looks_like_text(b"")); // empty is not pasteable text
+    }
+
+    #[test]
+    fn invisible_text_is_not_visible() {
+        for t in [
+            "",
+            " \t\r\n",
+            "\u{200B}",
+            "\u{FEFF}\n",
+            "\u{A0}\u{A0}",
+            "\u{2060}\u{200D}",
+            "\u{16}",
+            "\u{FFFC}",
+        ] {
+            assert!(!has_visible_text(t.as_bytes()), "{t:?}");
+        }
+        for t in ["a", ".", "\u{200B}szia", "\u{2764}\u{FE0F}", "ő"] {
+            assert!(has_visible_text(t.as_bytes()), "{t:?}");
+        }
+        assert!(has_visible_text(&[0xE1, 0xE9])); // Latin-2 bytes from tmux
     }
 
     #[test]

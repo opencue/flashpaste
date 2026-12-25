@@ -8,6 +8,7 @@ Release-tag policy: every `vX.Y` commit on `main` must be tagged and have a matc
 
 ### Fixed
 
+- A selection without a visible character (zero-width characters, no-break spaces, blank cells) no longer replaces a staged screenshot. Selecting an empty chat box more than 15 s after a screenshot did that, and pasting then sent an empty message instead of the image.
 - Double-paste under XWayland kitty, round two. The kitty `ctrl+v` interception is retired: under XWayland, `kitten @ ls` reports `is_focused=false` for every OS window and empty `foreground_processes`, so `kitty-paste-router.sh`'s tmux detection could never succeed. Every paste took the slow fallthrough (a background `launch` that lands seconds late under load), and the late second fire fell outside the daemon's 2.5 s dedup window — observed as identical 162-byte pastes 4 s apart. `config/keybindings.canonical` now requires kitty `ctrl+v` to be `UNBOUND` (new canonical keyword, enforced by `flashpaste-keybindings-check.sh`); tmux's `bind -n C-v` is the single Ctrl+V handler (~5 ms, pane id always from the pressing client). In non-tmux kitty windows the raw `0x16` reaches Claude Code, which reads the clipboard itself via the `wl-paste` shim; plain shells use kitty's native `ctrl+shift+v`.
 
 ### Added
