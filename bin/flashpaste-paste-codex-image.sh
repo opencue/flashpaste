@@ -40,6 +40,8 @@ foreground_image_agent() {
         read_stat "$pid" || continue
         [[ $tty == "$target_tty" && $group == "$target_group" && $foreground == "$target_group" ]] || continue
         if [[ $stat == "$pid (codex) "* || $stat == "$pid (claude) "* ]]; then
+            image_agent_name=claude
+            if [[ $stat == "$pid (codex) "* ]]; then image_agent_name=codex; fi
             return 0
         fi
         children=()
@@ -53,8 +55,8 @@ foreground_image_agent() {
     return 1
 }
 
-# GNOME's plain text is useful in any pane; only supported agents may receive a
-# staged PNG path. Other panes must not probe other image backends.
+# GNOME's clipboard is useful in any pane: a shell gets text, or the path of the
+# staged PNG. Other panes must not probe other image backends.
 image_agent=0
 if foreground_image_agent "$3"; then image_agent=1; fi
 [[ $image_agent == 1 || $mode == clipboard ]] || exit 1
@@ -102,8 +104,10 @@ elif [ -n "${WAYLAND_DISPLAY:-}${WAYLAND_SOCKET:-}" ]; then
     probe_types=("$wl" --list-types)
     read_png=("$wl" -t image/png)
     # A confirmed image can arrive late from a GNOME screenshot or a busy
-    # owner. Avoid falling into the slower clipboard round-trip at 300 ms.
-    read_timeout=0.65s
+    # owner. These are only upper limits: on a computer that is overloaded a
+    # short one ended in "Clipboard is empty" although the image was there.
+    read_timeout=4s
+    probe_timeout=2s
 elif [ -n "${DISPLAY:-}" ]; then
     backend=x11
     probe_types=(xclip -selection clipboard -t TARGETS -o)
@@ -114,7 +118,7 @@ else
 fi
 probe_clipboard() {
     [[ $backend != screenshot ]] || return 0
-    types=$(timeout -k 0.05s 0.10s "${probe_types[@]}" 2>/dev/null) || {
+    types=$(timeout -k 0.05s "${probe_timeout:-0.10s}" "${probe_types[@]}" 2>/dev/null) || {
         status=$?
         case $status in 124|137) native_fallback probe-types "$status" ;; esac
         return 1 # e.g. no clipboard selection; normal, don't log every text paste
@@ -146,7 +150,7 @@ trap 'if [[ -n $cache_check ]]; then wait "$cache_check" || :; fi; rm -f -- "$im
 read_gnome_clipboard() {
     [[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/flashpaste.sock" ]] || return 2
     # Allow the trigger's 1 s socket read plus its capability check.
-    timeout -k 0.05s 1.10s flashpaste-trigger --read-clipboard
+    timeout -k 0.05s 3s flashpaste-trigger --read-clipboard
 }
 kind=
 if [[ -n $bridge ]]; then
@@ -170,7 +174,6 @@ if [[ -n $bridge ]]; then
         *) kind= ;;
     esac
     if [[ $kind == png || $kind == text ]]; then
-        [[ $kind == text || $image_agent == 1 ]] || exit "$failure"
         backend=gnome
     else
         [[ $image_agent == 1 ]] || exit "$failure"
@@ -219,7 +222,15 @@ if [[ $kind != text ]]; then
     fi
     cache_check=
 fi
-[[ $kind == text ]] || foreground_image_agent "$3" || native_fallback pane-changed
+# A plain shell gets the quoted path of the image, which it can use as an
+# argument. An agent that has ended meanwhile gets nothing.
+[[ $kind == text || $image_agent == 0 ]] || foreground_image_agent "$3" || native_fallback pane-changed
+
+# Opted-in tmux callers send the native key to the original Codex pane.
+# Never turn a text offer or an explicit screenshot file into Ctrl+V.
+if [[ ${FLASHPASTE_CODEX_CTRL_V:-} == 1 && $mode == clipboard && $kind != text && ${image_agent_name:-} == codex ]]; then
+    exit 4
+fi
 
 # The synchronous tmux menu queue reads this client's reference before
 # processing another action from the same client. The reference names

@@ -14,7 +14,7 @@ cat >"$tmp/wl-paste" <<'END'
 #!/bin/sh
 case "$*" in
   "--list-types")
-    [ "${WL_SLOW:-0}" = 0 ] || sleep 1
+    [ "${WL_SLOW:-0}" = 0 ] || sleep 4
     printf '%s\n' "${WL_TYPES:-}"
     ;;
   "-t image/png")
@@ -133,8 +133,8 @@ assert_probe 1 DISPLAY=:1 WAYLAND_DISPLAY=wayland-0 X_TYPES=image/png WL_TYPES=t
 assert_probe 1 DISPLAY=:1 WAYLAND_DISPLAY=wayland-0 X_TYPES=image/png
 assert_probe 1 DISPLAY=:1 WAYLAND_DISPLAY=wayland-0 X_TYPES=image/png WL_TYPES=image/png WL_SLOW=1
 grep -q 'backend=wayland phase=probe-types status=124' "$tmp/fallback.log"
-assert_probe 0 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png WL_READ_DELAY=0.40
-assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png WL_READ_DELAY=2
+assert_probe 0 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png WL_READ_DELAY=2
+assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png WL_READ_DELAY=6
 grep -q 'backend=wayland phase=read-png status=124' "$tmp/fallback.log"
 assert_probe 0 DISPLAY=:1 WAYLAND_DISPLAY=wayland-0 X_TYPES=UTF8_STRING WL_TYPES=image/png
 assert_probe 1 DISPLAY=:1 X_TYPES=$'image/png\nUTF8_STRING'
@@ -227,15 +227,21 @@ esac
 END
 chmod +x "$tmp/flashpaste-gnome-clipboard"
 printf '790 (node) S 789 789 100 42 789 0\n' >"$FLASHPASTE_PROC_ROOT/790/stat"
-paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+# A shell without an agent gets the path of the image, never another backend.
+paste_mode=clipboard assert_probe 0 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+[[ $(wc -c <"$(staged_path)") = 80 ]]
+paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 WL_TYPES=image/png BRIDGE_KIND=none
 for agent in claude codex; do
     printf '790 (%s) S 789 790 100 42 789 0\n' "$agent" >"$FLASHPASTE_PROC_ROOT/790/stat"
     assert_probe 1 DISPLAY=:1 X_TYPES=image/png
-    paste_mode=clipboard assert_probe 1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
+    # An agent in the background does not count: the shell gets the path.
+    paste_mode=clipboard assert_probe 0 FLASHPASTE_CODEX_CTRL_V=1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
     printf '790 (%s) S 789 789 100 42 789 0\n' "$agent" >"$FLASHPASTE_PROC_ROOT/790/stat"
     paste_mode=clipboard assert_probe 0 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
     [[ $(wc -c <"$(staged_path)") = 80 ]]
 done
+# Only Codex in the foreground, and only when the caller asks, gets its own key.
+paste_mode=clipboard assert_probe 4 FLASHPASTE_CODEX_CTRL_V=1 WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false BRIDGE_KIND=png
 printf 'Új szöveg\nmásodik sor\n\n' >"$tmp/live-text"
 env WAYLAND_DISPLAY=wayland-0 FLASHPASTE_REAL_WL_PASTE=/bin/false DISPLAY=:1 \
     X_TYPES=image/png BRIDGE_KIND=text "$probe" on 0 100 "$token" clipboard
