@@ -143,6 +143,10 @@ The managed screenshots and their compressed copies have a soft target of 256 Mi
 
 FlashPaste does not change the original screenshot to make an attachment smaller. Large PNG attachments try lossless WebP after any necessary resize, preserving sharp text edges when the result fits. Small images still pass through unchanged; very large images fall back to the existing lossy compression when lossless WebP does not fit.
 
+### Why does the desktop freeze for a moment when I take a screenshot?
+
+GNOME 46 saves the picture on the compositor's main thread and waits for the disk; with a busy disk that is a visible freeze. The optional extension `fast-screenshot@flashpaste` writes the file in the background instead. The window, file name, clipboard and notification stay the same; screenshots no longer appear in the "Recent" list. Copy `share/gnome-shell/extensions/fast-screenshot@flashpaste` to `~/.local/share/gnome-shell/extensions/`, log out and in, then run `gnome-extensions enable fast-screenshot@flashpaste`.
+
 ### Q. Can I get rid of GNOME's "Screenshot captured" notifications?
 
 GNOME Shell posts one per capture and Settings has no switch for it. The installer adds a small extension, `hide-screenshot-notifications@flashpaste`, that removes them from the notification list. On Wayland a new extension is only picked up at the next login.

@@ -1,0 +1,7 @@
+{
+    "uuid": "fast-screenshot@flashpaste",
+    "name": "FlashPaste fast screenshot",
+    "description": "Saves PrtScr screenshots in the background, so the desktop does not freeze while the disk is busy.",
+    "shell-version": ["46"],
+    "version": 1
+}
